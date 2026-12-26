@@ -1,0 +1,9 @@
+target/
+.git/
+.env
+.idea/
+*.iml
+scripts/
+README.md
+ARCHITECTURE.md
+PROBLEM.md

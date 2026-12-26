@@ -73,6 +73,9 @@ class DispatchIntegrationTest {
             String[] members = createdTestRiders.stream().map(UUID::toString).toArray(String[]::new);
             redis.opsForGeo().remove(RiderLocationService.GEO_KEY, members);
             redis.opsForZSet().remove(RiderLocationService.LAST_SEEN_KEY, (Object[]) members);
+            for (UUID riderId : createdTestRiders) {
+                db.update("UPDATE riders SET active_orders = 0 WHERE user_id = ?", riderId);
+            }
             createdTestRiders.clear();
         }
         if (!createdTestOrders.isEmpty()) {

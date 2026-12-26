@@ -541,6 +541,14 @@ class OrderAndPaymentIntegrationTest {
             Map.of("X-Signature", signWebhook(Instant.now().getEpochSecond(), badTypeBody))).statusCode())
             .isEqualTo(400);
 
+        // Root redirect & public health check
+        var health = get("/health", null);
+        assertThat(health.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(health.body()).get("status").asText()).isEqualTo("ok");
+        var root = get("/", null);
+        assertThat(root.statusCode()).isEqualTo(302);
+        assertThat(root.headers().firstValue("Location")).contains("/docs");
+
         // OpenAPI /v3/api-docs works and exposes Step 2 paths
         var docs = get("/v3/api-docs", null);
         assertThat(docs.statusCode()).isEqualTo(200);

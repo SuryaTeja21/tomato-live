@@ -1,10 +1,191 @@
 # Tomato Live
 
-Run: `docker compose up -d`, set `JWT_SECRET`, then `mvn spring-boot:run`. API docs at `/docs`.
+Backend service for real-time food order dispatch, rider telemetry, signed payment webhooks, SSE live tracking with ETA, operational delay classification, and tool-grounded AI customer support.
 
-## Status
-- [x] Auth, roles, error format, eval actors (untested)
-- [ ] Orders, payments, locations, dispatch, tracking, AI support
+- **Live Deployment**: [https://tomato-live-omfd.onrender.com](https://tomato-live-omfd.onrender.com) (`GET /` redirects to `/docs`)
+- **OpenAPI / Swagger UI**: [https://tomato-live-omfd.onrender.com/docs](https://tomato-live-omfd.onrender.com/docs)
+- **Health Check**: [https://tomato-live-omfd.onrender.com/health](https://tomato-live-omfd.onrender.com/health)
+- **Architecture & Trade-offs**: See [ARCHITECTURE.md](ARCHITECTURE.md)
 
-## AI usage log
-- Claude: initial schema and auth skeleton.
+---
+
+## Tech Stack
+- **Language / Runtime**: Java 21, Spring Boot 3.5.7
+- **Persistence & Migrations**: PostgreSQL 16, `JdbcTemplate`, Flyway (`V1`–`V3`)
+- **Location Store & Async Queue**: Redis 7 (`GEOADD`/`GEOSEARCH`, last-seen `ZSET`, Redis Streams `dispatch:orders`)
+- **Auth & Docs**: Stateless HS256 JWT (`spring-boot-starter-oauth2-resource-server`), SpringDoc OpenAPI (`/docs`)
+- **AI Support**: Google Gemini REST API (`LLM_MODEL`, default `gemini-3.5-flash-lite`) or OpenAI-compatible tool calling with deterministic template fallback
+
+---
+
+## Local Setup
+
+### Prerequisites
+- Java 21 (Temurin/OpenJDK 21)
+- Maven 3.9+
+- Docker & Docker Compose
+- Node.js 20+ (optional, to run the 200-order / 100-rider simulator)
+
+### 1. Start PostgreSQL and Redis
+```bash
+docker compose up -d
+```
+
+### 2. Configure Environment Variables
+Copy `.env.example` to `.env` (never commit `.env`; it is gitignored) or export variables directly:
+```bash
+cp .env.example .env
+# Edit .env and set a 32+ character JWT_SECRET, WEBHOOK_SECRET=whsec_aiopen_r2_test, etc.
+```
+
+Required / supported environment variables:
+
+| Variable | Default / Required | Description |
+|---|---|---|
+| `DB_URL` | `jdbc:postgresql://localhost:5432/tomato` | PostgreSQL JDBC URL (for Neon direct connections use `?sslmode=require&channelBinding=require`) |
+| `DB_USER` | `tomato` | PostgreSQL username |
+| `DB_PASSWORD` | `tomato` | PostgreSQL password |
+| `REDIS_URL` | `redis://localhost:6379` | Redis connection URL |
+| `JWT_SECRET` | **Required** (32+ chars) | Secret key for HS256 JWT signing & verification |
+| `EVAL_ENABLED` | `false` | Set `true` to enable `POST /api/eval/actors` |
+| `WEBHOOK_SECRET` | empty | HMAC-SHA256 webhook secret (`whsec_aiopen_r2_test` for eval tests) |
+| `ADMIN_EMAIL` | empty | Optional startup admin email seeded if absent |
+| `ADMIN_PASSWORD` | empty | Optional startup admin password (<= 72 chars) |
+| `LLM_API_KEY` | empty | Gemini (or OpenAI `sk-...`) API key; falls back to `GEMINI_API_KEY`, or deterministic templates if unset |
+| `LLM_MODEL` | `gemini-3.5-flash-lite` | Gemini model ID |
+
+### 3. Run Locally with Maven
+```bash
+set -a && source .env && set +a
+mvn spring-boot:run
+```
+Open `http://localhost:8080/docs` in a browser.
+
+### 4. Build & Run with Docker
+```bash
+docker build -t tomato-live .
+docker run --rm -p 8080:8080 --network tomato-live_default \
+  -e DB_URL=jdbc:postgresql://postgres:5432/tomato \
+  -e DB_USER=tomato \
+  -e DB_PASSWORD=tomato \
+  -e REDIS_URL=redis://redis:6379 \
+  -e JWT_SECRET="replace-with-at-least-32-random-characters" \
+  -e EVAL_ENABLED=true \
+  -e WEBHOOK_SECRET=whsec_aiopen_r2_test \
+  tomato-live
+```
+
+---
+
+## Test Logins & Auth
+
+- **Customer / Restaurant / Rider self-registration**:
+  ```bash
+  curl -X POST http://localhost:8080/api/auth/register \
+    -H "Content-Type: application/json" \
+    -d '{"email":"customer1@example.com","password":"password123","role":"CUSTOMER","lat":12.9716,"lng":77.5946}'
+  ```
+  Login via `POST /api/auth/login` with `{"email":"...","password":"..."}`.
+- **Admin account**: Admins cannot self-register. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` at startup and sign in via `POST /api/auth/login`.
+- **Bulk eval actors** (when `EVAL_ENABLED=true`):
+  ```bash
+  curl -X POST http://localhost:8080/api/eval/actors \
+    -H "Content-Type: application/json" \
+    -d '{"riders":2,"restaurants":1,"customers":1,"near":{"lat":12.9716,"lng":77.5946},"rider_capacity":2}'
+  ```
+
+---
+
+## API Contract & Assumed Formats
+
+All authenticated routes require `Authorization: Bearer <jwt>`. All errors use the shape `{"error":{"code":"...","message":"..."}}`.
+
+### Orders & Payments
+- **`POST /api/orders`** (`CUSTOMER`, requires `Idempotency-Key` header):
+  ```json
+  {
+    "restaurant_id": "uuid",
+    "total": 245.50,
+    "delivery_lat": 12.9900,
+    "delivery_lng": 77.6200,
+    "items": [{ "name": "Masala Dosa", "quantity": 2, "price": 122.75 }]
+  }
+  ```
+  (`delivery_lat`, `delivery_lng`, and `items` are optional; coordinates default to the customer's `users` row.)
+  Same `Idempotency-Key` + same normalized payload returns the existing order (`200`); different payload returns `409`.
+- **`GET /api/orders/:id`** (`CUSTOMER` owner, `RESTAURANT` owner, assigned `RIDER` or rider with active `PENDING` offer, or `ADMIN`).
+- **`POST /api/orders/:id/status`**:
+  ```json
+  { "status": "ACCEPTED | READY | PICKED_UP | DELIVERED | CANCELLED", "reason": "optional" }
+  ```
+  - `ACCEPTED`: `RESTAURANT` owner only, requires `paid_at IS NOT NULL` (`PLACED → ACCEPTED`; unpaid returns `409`).
+  - `READY`: `RESTAURANT` owner (`ACCEPTED → READY`); triggers post-commit publish to Redis Stream `dispatch:orders`.
+  - `PICKED_UP` / `DELIVERED`: assigned `RIDER` (`READY → PICKED_UP → DELIVERED`); `DELIVERED` releases rider capacity.
+  - `CANCELLED`: `CUSTOMER` (`PLACED`, `ACCEPTED`), `RESTAURANT` (`PLACED`, `ACCEPTED`, `READY`), `ADMIN` (`PLACED`, `ACCEPTED`, `READY`, `PICKED_UP`); cancels active offers and releases rider capacity atomically.
+- **`POST /api/payments/webhook`**:
+  - Header: `X-Signature: t=<unix_seconds>,v1=<hex HMAC-SHA256(WEBHOOK_SECRET, "<t>.<raw_body>")>` (5-minute tolerance, constant-time check over exact raw body bytes).
+  - Body: `{"id":"evt_...","type":"payment.succeeded","data":{"order_id":"uuid","amount":245.50}}`.
+  - Duplicate event IDs return `409`; amount mismatches roll back `webhook_events` and return `400`.
+
+### Rider Locations & Dispatch
+- **`POST /api/riders/:id/location`** (`RIDER` owner): `{"lat": 12.9716, "lng": 77.5946}`. Updates Redis `GEO` (`riders:geo`) + last-seen `ZSET` (`riders:last_seen`); silent > `60s` goes offline.
+- **`GET /api/riders/:id/offers`** (`RIDER` owner or `ADMIN`): returns `{"offers":[{"offer_id","order_id","expires_at"}]}`.
+- **`POST /api/riders/:id/offers/:offerId/accept`** (`RIDER` owner): empty body or `{}`. Atomically updates `orders`, `offers`, and `riders.active_orders` in strict `orders → offers → riders` lock order; rejects expired offers (`> 30s`) with `409`.
+
+### Live Tracking (SSE), Ops Delays & AI Support
+- **`GET /api/orders/:id/track`** (`CUSTOMER` owner only, `text/event-stream`):
+  Streams initial snapshot immediately, live status/payment/assignment transitions, real-time rider location + Haversine ETA updates, and `: heartbeat` comments every `15s` without holding JDBC connections. Completes automatically on `DELIVERED` or `CANCELLED`.
+- **`GET /api/ops/delays`** & **`GET /api/ops/orders/:id/delay`** (`ADMIN` only):
+  Classifies order delays (`PAYMENT_PENDING`, `RESTAURANT_ACCEPTANCE_DELAY`, `KITCHEN_PREP_DELAY`, `RIDER_OFFERS_EXPIRED`, `NO_AVAILABLE_RIDER`, `RIDER_PICKUP_DELAY`, `RIDER_OFFLINE`, `TRANSIT_DELAY`, `ON_TIME`, `CANCELLED`).
+- **`POST /api/support/ask`** (`CUSTOMER` only):
+  ```json
+  { "question": "Where is my order and why is it late?", "order_id": "optional-uuid" }
+  ```
+  Executes customer-scoped tools (**tool names**: `list_my_orders`, `get_order_status`, `get_order_delay_analysis`) where `customer_id` is bound from the JWT outside the model, preserves Gemini `thoughtSignature` across tool turns, verifies returned status enums against tool outputs, and falls back to deterministic templates if the LLM fails or times out.
+
+---
+
+## Integration Tests & Simulator
+
+### Run Integration Tests
+Requires Docker Postgres and Redis running (`docker compose up -d`):
+```bash
+mvn test
+```
+Runs 11 integration tests across [OrderAndPaymentIntegrationTest.java](src/test/java/com/tomato/OrderAndPaymentIntegrationTest.java), [DispatchIntegrationTest.java](src/test/java/com/tomato/DispatchIntegrationTest.java), and [TrackingOpsAndSupportIntegrationTest.java](src/test/java/com/tomato/TrackingOpsAndSupportIntegrationTest.java) covering parallel idempotency races, conditional state transitions, webhook tampering/replay, 60s offline detection, 30s offer expiry + late accept + recovery sweep, parallel accept & `cancel-during-accept` races, SSE connection-pool safety, ops delay classification, and Gemini multi-turn tool calling (`thoughtSignature` + anti-hallucination + fallback).
+
+### Run the 200-Order / 100-Moving-Rider Simulator
+```bash
+BASE_URL=http://localhost:8080 node scripts/simulate.mjs
+```
+Configurable env flags: `ORDERS=200`, `RIDERS=100`, `RIDER_CAPACITY=2`, `CONCURRENCY=20`, `WEBHOOK_SECRET=whsec_aiopen_r2_test`.
+
+Measured locally against the Dockerized app (`Dockerfile` + Compose Postgres 16 & Redis 7):
+- `orders_created`: `200`, `orders_delivered`: `200` in `3.61s`
+- `location_pings_sent`: `500`
+- `double_assignments`: `0`, `over_capacity_violations`: `0`
+- `create_latency_p50_ms`: `12ms`, `p95`: `191ms`
+- `ready_to_delivered_p50_ms`: `883ms`, `p95`: `1131ms`
+
+---
+
+## Honest Feature Status
+
+- [x] **M1** Auth & roles (`CUSTOMER`, `RESTAURANT`, `RIDER`, `ADMIN` JWT), Jakarta validation, consistent `ApiError` format, `/docs` OpenAPI
+- [x] **M2** Order state machine (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` + `CANCELLED`) with conditional `UPDATE`s and parallel-safe `Idempotency-Key`
+- [x] **M3** Rider locations via pipelined Redis `GEOADD` + `ZADD` last-seen sorted set (`60s` offline cutoff + periodic pruning)
+- [x] **M4** Async Redis Stream dispatch worker (`AFTER_COMMIT`), `30s` offer expiry & re-offer to next rider, recovery sweep, atomic conditional accept (`orders → offers → riders`)
+- [x] **M5** Customer-only SSE live tracking (`GET /api/orders/:id/track`) with moving rider location, dynamic Haversine ETA, heartbeats, and zero held DB connections
+- [x] **M6** Signed payment webhook (`X-Signature` raw-body HMAC-SHA256, constant-time compare, 5-minute window, exact amount check, atomic deduplication)
+- [x] **M7** AI support (`POST /api/support/ask`) with `gemini-3.5-flash-lite` tool calls scoped to JWT customer, status grounding, template fallback, and admin delay classification (`/api/ops/delays`)
+- [x] **G1** Integration tests for idempotency, webhook, dispatch, cancel-during-accept, SSE, and LLM tool-calling races
+- [x] **G2** Standalone 200-order / 100-moving-rider simulator ([scripts/simulate.mjs](scripts/simulate.mjs))
+- [ ] **Bonus** Route batching (2 orders per route) — not implemented
+- [ ] **Bonus** Surge-aware assignment — not implemented
+- [ ] **Bonus** Per-route rate limiting — not implemented
+
+---
+
+## AI Usage Log
+- **Starter skeleton**: Initial Spring Boot project, Flyway `V1` schema, `SecurityConfig`, `AuthController`, `ErrorHandler`, and `EvalController` provided in starter template.
+- **Coding Assistant (Antigravity / Gemini)**: Implemented Steps 2–5 incrementally (order idempotency & state machine, raw-body HMAC payment webhook, Redis GEO + Stream dispatch worker + recovery sweep, SSE tracking + Haversine ETA, ops delay classifier, Gemini `gemini-3.5-flash-lite` tool loop with `thoughtSignature` preservation & grounding/fallback, integration tests, simulator, and documentation), debugged multi-context Spring test stream sharing and Neon JDBC connection URL configuration, and verified both local Docker simulation and live Render end-to-end checks.
