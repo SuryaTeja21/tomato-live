@@ -14,6 +14,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.*;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -26,10 +27,12 @@ public class OrderService {
 
     private final JdbcTemplate db;
     private final ObjectMapper mapper;
+    private final ApplicationEventPublisher events;
 
-    public OrderService(JdbcTemplate db, ObjectMapper mapper) {
+    public OrderService(JdbcTemplate db, ObjectMapper mapper, ApplicationEventPublisher events) {
         this.db = db;
         this.mapper = mapper;
+        this.events = events;
     }
 
     public record CreateOrderResult(OrderResponse order, boolean created) {}
@@ -100,7 +103,7 @@ public class OrderService {
             case "ADMIN" -> true;
             case "CUSTOMER" -> caller.id().equals(order.customerId());
             case "RESTAURANT" -> caller.id().equals(order.restaurantId());
-            case "RIDER" -> caller.id().equals(order.riderId());
+            case "RIDER" -> caller.id().equals(order.riderId()) || hasPendingOffer(orderId, caller.id());
             default -> false;
         };
         if (!allowed) {
@@ -141,11 +144,7 @@ public class OrderService {
                 SET status = 'PICKED_UP', picked_up_at = now()
                 WHERE id = ? AND rider_id = ? AND status = 'READY'
                 """, orderId, caller.id());
-            case DELIVERED -> db.update("""
-                UPDATE orders
-                SET status = 'DELIVERED', delivered_at = now()
-                WHERE id = ? AND rider_id = ? AND status = 'PICKED_UP'
-                """, orderId, caller.id());
+            case DELIVERED -> deliverOrder(orderId, caller.id());
             case CANCELLED -> cancelOrder(orderId, caller, cleanReason);
             case PLACED -> 0;
         };
@@ -158,6 +157,10 @@ public class OrderService {
             }
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                 "Illegal status transition from " + latest.status() + " to " + target);
+        }
+
+        if (target == OrderStatus.READY) {
+            events.publishEvent(new OrderReadyEvent(orderId));
         }
 
         return findById(orderId)
@@ -181,25 +184,69 @@ public class OrderService {
         }
     }
 
+    private record RiderAssignment(UUID riderId) {}
+
+    private boolean hasPendingOffer(UUID orderId, UUID riderId) {
+        Integer count = db.queryForObject("""
+            SELECT count(*) FROM offers
+            WHERE order_id = ? AND rider_id = ? AND status = 'PENDING' AND expires_at > now()
+            """, Integer.class, orderId, riderId);
+        return count != null && count > 0;
+    }
+
+    private int deliverOrder(UUID orderId, UUID riderId) {
+        var rows = db.query("""
+            UPDATE orders
+            SET status = 'DELIVERED', delivered_at = now()
+            WHERE id = ? AND rider_id = ? AND status = 'PICKED_UP'
+            RETURNING rider_id
+            """, (rs, i) -> new RiderAssignment(rs.getObject("rider_id", UUID.class)), orderId, riderId);
+        if (rows.isEmpty()) return 0;
+        releaseRiderCapacity(rows.get(0).riderId());
+        return 1;
+    }
+
     private int cancelOrder(UUID orderId, AuthUser caller, String reason) {
-        return switch (caller.role()) {
-            case "CUSTOMER" -> db.update("""
+        List<RiderAssignment> rows = switch (caller.role()) {
+            case "CUSTOMER" -> db.query("""
                 UPDATE orders
                 SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = ?
                 WHERE id = ? AND customer_id = ? AND status IN ('PLACED', 'ACCEPTED')
-                """, reason, orderId, caller.id());
-            case "RESTAURANT" -> db.update("""
+                RETURNING rider_id
+                """, (rs, i) -> new RiderAssignment(rs.getObject("rider_id", UUID.class)), reason, orderId, caller.id());
+            case "RESTAURANT" -> db.query("""
                 UPDATE orders
                 SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = ?
                 WHERE id = ? AND restaurant_id = ? AND status IN ('PLACED', 'ACCEPTED', 'READY')
-                """, reason, orderId, caller.id());
-            case "ADMIN" -> db.update("""
+                RETURNING rider_id
+                """, (rs, i) -> new RiderAssignment(rs.getObject("rider_id", UUID.class)), reason, orderId, caller.id());
+            case "ADMIN" -> db.query("""
                 UPDATE orders
                 SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = ?
                 WHERE id = ? AND status IN ('PLACED', 'ACCEPTED', 'READY', 'PICKED_UP')
-                """, reason, orderId);
-            default -> 0;
+                RETURNING rider_id
+                """, (rs, i) -> new RiderAssignment(rs.getObject("rider_id", UUID.class)), reason, orderId);
+            default -> List.of();
         };
+        if (rows.isEmpty()) return 0;
+
+        // Lock order matches acceptOffer: orders -> offers -> riders
+        db.update("""
+            UPDATE offers
+            SET status = 'CANCELLED'
+            WHERE order_id = ? AND status IN ('PENDING', 'ACCEPTED')
+            """, orderId);
+        releaseRiderCapacity(rows.get(0).riderId());
+        return 1;
+    }
+
+    private void releaseRiderCapacity(UUID riderId) {
+        if (riderId == null) return;
+        db.update("""
+            UPDATE riders
+            SET active_orders = active_orders - 1
+            WHERE user_id = ? AND active_orders > 0
+            """, riderId);
     }
 
     private Optional<OrderResponse> findById(UUID id) {

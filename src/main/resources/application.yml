@@ -19,3 +19,10 @@ app:
   webhook-secret: ${WEBHOOK_SECRET:}
   admin-email: ${ADMIN_EMAIL:}
   admin-password: ${ADMIN_PASSWORD:}
+  dispatch:
+    offer-ttl-ms: ${DISPATCH_OFFER_TTL_MS:30000}
+    radius-km: ${DISPATCH_RADIUS_KM:15.0}
+    offline-after-ms: ${DISPATCH_OFFLINE_AFTER_MS:60000}
+    expiry-sweep-ms: ${DISPATCH_EXPIRY_SWEEP_MS:1000}
+    recovery-sweep-ms: ${DISPATCH_RECOVERY_SWEEP_MS:3000}
+    retry-cooldown-ms: ${DISPATCH_RETRY_COOLDOWN_MS:5000}
