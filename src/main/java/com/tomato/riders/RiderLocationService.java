@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.geo.*;
 import org.springframework.data.redis.connection.RedisGeoCommands;
 import org.springframework.data.redis.core.RedisOperations;
@@ -23,6 +24,7 @@ public class RiderLocationService {
 
     private final StringRedisTemplate redis;
     private final JdbcTemplate db;
+    private final ApplicationEventPublisher events;
     private final long offlineAfterMs;
     private final Set<UUID> verifiedRiders = ConcurrentHashMap.newKeySet();
 
@@ -32,9 +34,11 @@ public class RiderLocationService {
     public RiderLocationService(
             StringRedisTemplate redis,
             JdbcTemplate db,
+            ApplicationEventPublisher events,
             @Value("${app.dispatch.offline-after-ms:60000}") long offlineAfterMs) {
         this.redis = redis;
         this.db = db;
+        this.events = events;
         this.offlineAfterMs = offlineAfterMs;
     }
 
@@ -55,6 +59,7 @@ public class RiderLocationService {
                 return null;
             }
         });
+        events.publishEvent(new RiderMovedEvent(riderId, lat, lng));
         return Instant.ofEpochMilli(nowMs);
     }
 

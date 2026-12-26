@@ -1,6 +1,7 @@
 package com.tomato.dispatch;
 
 import com.tomato.orders.OrderReadyEvent;
+import com.tomato.orders.OrderUpdatedEvent;
 import com.tomato.riders.RiderDtos.*;
 import com.tomato.riders.RiderLocationService;
 import com.tomato.riders.RiderLocationService.NearbyRider;
@@ -10,6 +11,7 @@ import java.util.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
@@ -30,6 +32,7 @@ public class DispatchService {
     private final JdbcTemplate db;
     private final StringRedisTemplate redis;
     private final RiderLocationService locations;
+    private final ApplicationEventPublisher events;
     private final long offerTtlMs;
     private final double radiusKm;
     private final long retryCooldownMs;
@@ -38,12 +41,14 @@ public class DispatchService {
             JdbcTemplate db,
             StringRedisTemplate redis,
             RiderLocationService locations,
+            ApplicationEventPublisher events,
             @Value("${app.dispatch.offer-ttl-ms:30000}") long offerTtlMs,
             @Value("${app.dispatch.radius-km:15.0}") double radiusKm,
             @Value("${app.dispatch.retry-cooldown-ms:5000}") long retryCooldownMs) {
         this.db = db;
         this.redis = redis;
         this.locations = locations;
+        this.events = events;
         this.offerTtlMs = offerTtlMs;
         this.radiusKm = radiusKm;
         this.retryCooldownMs = retryCooldownMs;
@@ -234,6 +239,7 @@ public class DispatchService {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Rider has reached maximum order capacity");
         }
 
+        events.publishEvent(new OrderUpdatedEvent(offer.orderId()));
         return new AcceptOfferResponse(offerId, offer.orderId(), riderId, "ACCEPTED");
     }
 

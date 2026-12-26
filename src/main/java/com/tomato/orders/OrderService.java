@@ -162,6 +162,7 @@ public class OrderService {
         if (target == OrderStatus.READY) {
             events.publishEvent(new OrderReadyEvent(orderId));
         }
+        events.publishEvent(new OrderUpdatedEvent(orderId));
 
         return findById(orderId)
             .orElseThrow(() -> new IllegalStateException("Order missing after update"));

@@ -26,3 +26,21 @@ app:
     expiry-sweep-ms: ${DISPATCH_EXPIRY_SWEEP_MS:1000}
     recovery-sweep-ms: ${DISPATCH_RECOVERY_SWEEP_MS:3000}
     retry-cooldown-ms: ${DISPATCH_RETRY_COOLDOWN_MS:5000}
+  tracking:
+    heartbeat-ms: ${TRACKING_HEARTBEAT_MS:15000}
+    emitter-timeout-ms: ${TRACKING_EMITTER_TIMEOUT_MS:600000}
+  ops:
+    payment-delay-sec: ${OPS_PAYMENT_DELAY_SEC:180}
+    accept-delay-sec: ${OPS_ACCEPT_DELAY_SEC:180}
+    prep-delay-sec: ${OPS_PREP_DELAY_SEC:900}
+    dispatch-delay-sec: ${OPS_DISPATCH_DELAY_SEC:120}
+    pickup-delay-sec: ${OPS_PICKUP_DELAY_SEC:480}
+    transit-delay-sec: ${OPS_TRANSIT_DELAY_SEC:1500}
+  llm:
+    api-key: ${LLM_API_KEY:}
+    provider: ${LLM_PROVIDER:auto}
+    gemini-model: ${LLM_GEMINI_MODEL:gemini-2.5-flash}
+    gemini-base-url: ${LLM_GEMINI_BASE_URL:https://generativelanguage.googleapis.com}
+    openai-model: ${LLM_OPENAI_MODEL:gpt-4o-mini}
+    openai-base-url: ${LLM_OPENAI_BASE_URL:https://api.openai.com}
+    timeout-ms: ${LLM_TIMEOUT_MS:10000}

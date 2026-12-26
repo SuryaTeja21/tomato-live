@@ -2,6 +2,7 @@ package com.tomato.payments;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tomato.orders.OrderUpdatedEvent;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validator;
 import jakarta.validation.constraints.DecimalMin;
@@ -18,6 +19,7 @@ import java.util.*;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -32,15 +34,18 @@ public class PaymentWebhookService {
     private final ObjectMapper mapper;
     private final Validator validator;
     private final String webhookSecret;
+    private final ApplicationEventPublisher events;
 
     public PaymentWebhookService(
             JdbcTemplate db,
             ObjectMapper mapper,
             Validator validator,
+            ApplicationEventPublisher events,
             @Value("${app.webhook-secret:}") String webhookSecret) {
         this.db = db;
         this.mapper = mapper;
         this.validator = validator;
+        this.events = events;
         this.webhookSecret = webhookSecret;
     }
 
@@ -96,6 +101,7 @@ public class PaymentWebhookService {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Order is already paid or cancelled");
         }
 
+        events.publishEvent(new OrderUpdatedEvent(orderId));
         return Map.of("received", true, "event_id", event.id(), "order_id", orderId);
     }
 
