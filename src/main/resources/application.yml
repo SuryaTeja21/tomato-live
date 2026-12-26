@@ -39,7 +39,7 @@ app:
   llm:
     api-key: ${LLM_API_KEY:}
     provider: ${LLM_PROVIDER:auto}
-    gemini-model: ${LLM_GEMINI_MODEL:gemini-2.5-flash}
+    model: ${LLM_MODEL:gemini-3.5-flash-lite}
     gemini-base-url: ${LLM_GEMINI_BASE_URL:https://generativelanguage.googleapis.com}
     openai-model: ${LLM_OPENAI_MODEL:gpt-4o-mini}
     openai-base-url: ${LLM_OPENAI_BASE_URL:https://api.openai.com}

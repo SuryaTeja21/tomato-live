@@ -422,12 +422,13 @@ class TrackingOpsAndSupportIntegrationTest {
             if (contents.size() == 1) {
                 return new MockResponse(200, """
                     {"candidates":[{"content":{"role":"model","parts":[
-                      {"functionCall":{"name":"get_order_status","args":{"order_id":"%s"}}},
+                      {"thoughtSignature":"sig_test_12345","functionCall":{"name":"get_order_status","args":{"order_id":"%s"}}},
                       {"functionCall":{"name":"get_order_delay_analysis","args":{"order_id":"%s"}}}
                     ]}}]}
                     """.formatted(c1Order, c1Order));
             }
-            // Round 2: LLM receives real DB tool outputs and answers accurately
+            // Round 2: verify echoed model parts preserve thoughtSignature verbatim and tool outputs are present
+            assertThat(contents.get(1).get("parts").get(0).get("thoughtSignature").asText()).isEqualTo("sig_test_12345");
             String toolOutputs = contents.get(contents.size() - 1).toString();
             assertThat(toolOutputs).contains("ACCEPTED").contains("KITCHEN_PREP_DELAY");
             return new MockResponse(200, """

@@ -136,7 +136,8 @@ public class SupportService {
         }
         if (!trace.observedStatuses.isEmpty()) {
             String upper = answer.toUpperCase(Locale.ROOT);
-            boolean mentionsObserved = trace.observedStatuses.stream().anyMatch(upper::contains);
+            boolean mentionsObserved = trace.observedStatuses.stream()
+                .anyMatch(s -> upper.contains(s) || upper.contains(s.replace('_', ' ')));
             if (!mentionsObserved) {
                 return false;
             }

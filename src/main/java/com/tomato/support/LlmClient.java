@@ -45,7 +45,7 @@ public class LlmClient {
             ObjectMapper mapper,
             @Value("${app.llm.api-key:}") String apiKey,
             @Value("${app.llm.provider:auto}") String provider,
-            @Value("${app.llm.gemini-model:gemini-2.5-flash}") String geminiModel,
+            @Value("${app.llm.model:gemini-3.5-flash-lite}") String geminiModel,
             @Value("${app.llm.gemini-base-url:https://generativelanguage.googleapis.com}") String geminiBaseUrl,
             @Value("${app.llm.openai-model:gpt-4o-mini}") String openaiModel,
             @Value("${app.llm.openai-base-url:https://api.openai.com}") String openaiBaseUrl,
@@ -98,7 +98,6 @@ public class LlmClient {
             payload.putObject("systemInstruction").putArray("parts").addObject().put("text", SYSTEM_PROMPT);
             payload.set("contents", contents);
             payload.set("tools", tools);
-            payload.putObject("generationConfig").put("temperature", 0.1);
 
             HttpRequest req = HttpRequest.newBuilder()
                 .uri(URI.create(url))
@@ -110,7 +109,7 @@ public class LlmClient {
 
             HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
             if (res.statusCode() < 200 || res.statusCode() >= 300) {
-                log.warn("Gemini API returned HTTP {}", res.statusCode());
+                log.warn("Gemini API returned HTTP {}: {}", res.statusCode(), res.body());
                 return Optional.empty();
             }
 
@@ -137,7 +136,11 @@ public class LlmClient {
                 return answer.isBlank() ? Optional.empty() : Optional.of(answer);
             }
 
-            contents.add(candidateContent);
+            // Preserve the model turn's parts verbatim (including opaque thoughtSignature tokens).
+            ObjectNode modelTurn = mapper.createObjectNode();
+            modelTurn.put("role", "model");
+            modelTurn.set("parts", parts.deepCopy());
+            contents.add(modelTurn);
             ObjectNode toolRespTurn = contents.addObject().put("role", "user");
             ArrayNode respParts = toolRespTurn.putArray("parts");
             for (JsonNode fc : functionCalls) {
