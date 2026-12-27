@@ -1,7 +1,6 @@
 package com.tomato.tracking;
 
 import com.tomato.common.AuthUser;
-import com.tomato.orders.DeliveryPinService;
 import com.tomato.orders.OrderUpdatedEvent;
 import com.tomato.riders.RiderLocationService;
 import com.tomato.riders.RiderLocationService.RiderPoint;
@@ -10,7 +9,6 @@ import com.tomato.tracking.EtaCalculator.EtaEstimate;
 import com.tomato.tracking.TrackingDtos.*;
 import java.io.IOException;
 import java.time.Instant;
-import java.time.OffsetDateTime;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -30,7 +28,6 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 public class TrackingService {
     private final JdbcTemplate db;
     private final RiderLocationService locations;
-    private final DeliveryPinService pinService;
     private final long emitterTimeoutMs;
 
     private final ConcurrentHashMap<UUID, CopyOnWriteArraySet<TrackSession>> byOrder = new ConcurrentHashMap<>();
@@ -45,9 +42,7 @@ public class TrackingService {
         Double restLat,
         Double restLng,
         Double destLat,
-        Double destLng,
-        Instant pinExpiresAt,
-        int pinAttempts
+        Double destLng
     ) {}
 
     private static final class TrackSession {
@@ -65,11 +60,9 @@ public class TrackingService {
     public TrackingService(
             JdbcTemplate db,
             RiderLocationService locations,
-            DeliveryPinService pinService,
             @Value("${app.tracking.emitter-timeout-ms:600000}") long emitterTimeoutMs) {
         this.db = db;
         this.locations = locations;
-        this.pinService = pinService;
         this.emitterTimeoutMs = emitterTimeoutMs;
     }
 
@@ -217,7 +210,6 @@ public class TrackingService {
     private Optional<TrackOrderRow> fetchOrderSnapshot(UUID orderId) {
         var rows = db.query("""
             SELECT o.id, o.customer_id, o.rider_id, o.status, (o.paid_at IS NOT NULL) AS paid,
-                   o.delivery_pin_expires_at, o.delivery_pin_attempts,
                    r.lat AS rest_lat, r.lng AS rest_lng,
                    COALESCE(o.delivery_lat, c.lat) AS dest_lat,
                    COALESCE(o.delivery_lng, c.lng) AS dest_lng
@@ -225,37 +217,23 @@ public class TrackingService {
             JOIN users r ON r.id = o.restaurant_id
             JOIN users c ON c.id = o.customer_id
             WHERE o.id = ?
-            """, (rs, i) -> {
-            OffsetDateTime pinExp = rs.getObject("delivery_pin_expires_at", OffsetDateTime.class);
-            return new TrackOrderRow(
-                rs.getObject("id", UUID.class),
-                rs.getObject("customer_id", UUID.class),
-                rs.getObject("rider_id", UUID.class),
-                rs.getString("status"),
-                rs.getBoolean("paid"),
-                rs.getObject("rest_lat", Double.class),
-                rs.getObject("rest_lng", Double.class),
-                rs.getObject("dest_lat", Double.class),
-                rs.getObject("dest_lng", Double.class),
-                pinExp == null ? null : pinExp.toInstant(),
-                rs.getInt("delivery_pin_attempts")
-            );
-        }, orderId);
+            """, (rs, i) -> new TrackOrderRow(
+            rs.getObject("id", UUID.class),
+            rs.getObject("customer_id", UUID.class),
+            rs.getObject("rider_id", UUID.class),
+            rs.getString("status"),
+            rs.getBoolean("paid"),
+            rs.getObject("rest_lat", Double.class),
+            rs.getObject("rest_lng", Double.class),
+            rs.getObject("dest_lat", Double.class),
+            rs.getObject("dest_lng", Double.class)
+        ), orderId);
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
     }
 
-    private TrackingEvent buildEvent(TrackOrderRow row, RiderPoint riderLoc) {
+    private static TrackingEvent buildEvent(TrackOrderRow row, RiderPoint riderLoc) {
         EtaEstimate eta = EtaCalculator.compute(
             row.status(), row.restLat(), row.restLng(), row.destLat(), row.destLng(), riderLoc);
-        String activePin = null;
-        Instant pinExpiresAt = null;
-        if ("PICKED_UP".equals(row.status())) {
-            Optional<String> pin = pinService.getActivePin(row.orderId(), row.pinExpiresAt(), row.pinAttempts());
-            if (pin.isPresent()) {
-                activePin = pin.get();
-                pinExpiresAt = row.pinExpiresAt();
-            }
-        }
         return new TrackingEvent(
             row.orderId(),
             row.status(),
@@ -265,9 +243,7 @@ public class TrackingService {
             eta.distanceKm(),
             eta.etaSeconds(),
             eta.etaMinutes(),
-            Instant.now(),
-            activePin,
-            pinExpiresAt
+            Instant.now()
         );
     }
 

@@ -4,7 +4,6 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tomato.common.AuthUser;
-import com.tomato.orders.DeliveryPinService.GeneratedPin;
 import com.tomato.orders.OrderDtos.*;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -13,19 +12,13 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.time.Instant;
 import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
 import java.util.*;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
-import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 @Service
@@ -35,36 +28,19 @@ public class OrderService {
     private final JdbcTemplate db;
     private final ObjectMapper mapper;
     private final ApplicationEventPublisher events;
-    private final DeliveryPinService pinService;
-    private final TransactionTemplate txTemplate;
 
-    public OrderService(
-            JdbcTemplate db,
-            ObjectMapper mapper,
-            ApplicationEventPublisher events,
-            DeliveryPinService pinService,
-            PlatformTransactionManager txManager) {
+    public OrderService(JdbcTemplate db, ObjectMapper mapper, ApplicationEventPublisher events) {
         this.db = db;
         this.mapper = mapper;
         this.events = events;
-        this.pinService = pinService;
-        this.txTemplate = new TransactionTemplate(txManager);
     }
 
     public record CreateOrderResult(OrderResponse order, boolean created) {}
 
     private record OrderRow(
         OrderResponse response,
-        String requestHash,
-        Instant pinExpiresAt,
-        int pinAttempts
+        String requestHash
     ) {}
-
-    private enum DeliveryOutcomeType {
-        SUCCESS, NOT_FOUND, FORBIDDEN, ILLEGAL_TRANSITION, NO_ACTIVE_PIN, EXHAUSTED, EXPIRED, INVALID_PIN
-    }
-
-    private record DeliveryOutcome(DeliveryOutcomeType type, String currentStatus, int attemptsAfter) {}
 
     @Transactional
     public CreateOrderResult createOrder(UUID customerId, String idempotencyKey, CreateOrderRequest req) {
@@ -120,7 +96,7 @@ public class OrderService {
             newOrderId, customerId, req.restaurantId(), normalizedTotal, idempotencyKey,
             requestHash, deliveryLat, deliveryLng, itemsJson);
 
-        OrderRow stored = findRowByCustomerAndIdempotencyKey(customerId, idempotencyKey)
+        OrderRow stored = findByCustomerAndIdempotencyKey(customerId, idempotencyKey)
             .orElseThrow(() -> new IllegalStateException("Order missing after idempotent insert"));
 
         if (inserted == 0) {
@@ -133,9 +109,8 @@ public class OrderService {
     }
 
     public OrderResponse getOrder(UUID orderId, AuthUser caller) {
-        OrderRow row = findRowById(orderId)
+        OrderResponse order = findById(orderId)
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Order not found"));
-        OrderResponse order = row.response();
         boolean allowed = switch (caller.role()) {
             case "ADMIN" -> true;
             case "CUSTOMER" -> caller.id().equals(order.customerId());
@@ -146,18 +121,10 @@ public class OrderService {
         if (!allowed) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Not allowed to access this order");
         }
-        // Only expose active one-time PIN to the owning customer while status is PICKED_UP.
-        if ("CUSTOMER".equals(caller.role())
-                && caller.id().equals(order.customerId())
-                && "PICKED_UP".equals(order.status())) {
-            Optional<String> activePin = pinService.getActivePin(orderId, row.pinExpiresAt(), row.pinAttempts());
-            if (activePin.isPresent()) {
-                return withDeliveryPin(order, activePin.get(), row.pinExpiresAt());
-            }
-        }
         return order;
     }
 
+    @Transactional
     public OrderResponse updateStatus(UUID orderId, AuthUser caller, UpdateOrderStatusRequest req) {
         OrderStatus target = req.status();
         if (target == OrderStatus.PLACED) {
@@ -169,77 +136,32 @@ public class OrderService {
 
         checkRoleAndOwnership(current, caller, target);
 
-        if (target == OrderStatus.DELIVERED) {
-            if (!"PICKED_UP".equals(current.status())) {
-                throw new ResponseStatusException(HttpStatus.CONFLICT,
-                    "Illegal status transition from " + current.status() + " to DELIVERED");
-            }
-            if (req.deliveryPin() == null || req.deliveryPin().isBlank()) {
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "delivery_pin is required to mark order DELIVERED");
-            }
-            if (!pinService.isValidFormat(req.deliveryPin())) {
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "delivery_pin must be a 6-digit numeric PIN");
-            }
-
-            DeliveryOutcome outcome = deliverOrderWithPin(orderId, caller.id(), req.deliveryPin());
-            switch (outcome.type()) {
-                case NOT_FOUND -> throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Order not found");
-                case FORBIDDEN -> throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Not allowed to set status to DELIVERED");
-                case ILLEGAL_TRANSITION -> throw new ResponseStatusException(HttpStatus.CONFLICT,
-                    "Illegal status transition from " + outcome.currentStatus() + " to DELIVERED");
-                case NO_ACTIVE_PIN -> throw new ResponseStatusException(HttpStatus.CONFLICT,
-                    "Order does not have an active delivery verification PIN");
-                case EXHAUSTED -> throw new ResponseStatusException(HttpStatus.CONFLICT,
-                    "Delivery PIN verification attempts exhausted");
-                case EXPIRED -> throw new ResponseStatusException(HttpStatus.CONFLICT,
-                    "Delivery PIN has expired");
-                case INVALID_PIN -> {
-                    int remaining = Math.max(0, pinService.maxAttempts() - outcome.attemptsAfter());
-                    if (remaining == 0) {
-                        throw new ResponseStatusException(HttpStatus.FORBIDDEN,
-                            "Invalid delivery PIN; verification attempts exhausted");
-                    }
-                    throw new ResponseStatusException(HttpStatus.FORBIDDEN,
-                        "Invalid delivery PIN (" + remaining + " attempt" + (remaining == 1 ? "" : "s") + " remaining)");
-                }
-                case SUCCESS -> {
-                    return findById(orderId)
-                        .orElseThrow(() -> new IllegalStateException("Order missing after delivery"));
-                }
-            }
-        }
-
         String cleanReason = req.reason() == null || req.reason().isBlank()
             ? null
             : req.reason().trim().substring(0, Math.min(req.reason().trim().length(), 500));
 
-        Integer updated = txTemplate.execute(txStatus -> {
-            int rowsUpdated = switch (target) {
-                case ACCEPTED -> db.update("""
-                    UPDATE orders
-                    SET status = 'ACCEPTED', accepted_at = now()
-                    WHERE id = ? AND restaurant_id = ? AND status = 'PLACED' AND paid_at IS NOT NULL
-                    """, orderId, caller.id());
-                case READY -> db.update("""
-                    UPDATE orders
-                    SET status = 'READY', ready_at = now()
-                    WHERE id = ? AND restaurant_id = ? AND status = 'ACCEPTED'
-                    """, orderId, caller.id());
-                case PICKED_UP -> pickUpOrder(orderId, caller.id());
-                case CANCELLED -> cancelOrder(orderId, caller, cleanReason);
-                case PLACED, DELIVERED -> 0;
-            };
+        int updated = switch (target) {
+            case ACCEPTED -> db.update("""
+                UPDATE orders
+                SET status = 'ACCEPTED', accepted_at = now()
+                WHERE id = ? AND restaurant_id = ? AND status = 'PLACED' AND paid_at IS NOT NULL
+                """, orderId, caller.id());
+            case READY -> db.update("""
+                UPDATE orders
+                SET status = 'READY', ready_at = now()
+                WHERE id = ? AND restaurant_id = ? AND status = 'ACCEPTED'
+                """, orderId, caller.id());
+            case PICKED_UP -> db.update("""
+                UPDATE orders
+                SET status = 'PICKED_UP', picked_up_at = now()
+                WHERE id = ? AND rider_id = ? AND status = 'READY'
+                """, orderId, caller.id());
+            case DELIVERED -> deliverOrder(orderId, caller.id());
+            case CANCELLED -> cancelOrder(orderId, caller, cleanReason);
+            case PLACED -> 0;
+        };
 
-            if (rowsUpdated > 0) {
-                if (target == OrderStatus.READY) {
-                    events.publishEvent(new OrderReadyEvent(orderId));
-                }
-                events.publishEvent(new OrderUpdatedEvent(orderId));
-            }
-            return rowsUpdated;
-        });
-
-        if (updated == null || updated == 0) {
+        if (updated == 0) {
             OrderResponse latest = findById(orderId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Order not found"));
             if (target == OrderStatus.ACCEPTED && "PLACED".equals(latest.status()) && !latest.paid()) {
@@ -249,139 +171,13 @@ public class OrderService {
                 "Illegal status transition from " + latest.status() + " to " + target);
         }
 
+        if (target == OrderStatus.READY) {
+            events.publishEvent(new OrderReadyEvent(orderId));
+        }
+        events.publishEvent(new OrderUpdatedEvent(orderId));
+
         return findById(orderId)
             .orElseThrow(() -> new IllegalStateException("Order missing after update"));
-    }
-
-    private int pickUpOrder(UUID orderId, UUID riderId) {
-        GeneratedPin pin = pinService.generate(orderId);
-        int updated = db.update("""
-            UPDATE orders
-            SET status = 'PICKED_UP',
-                picked_up_at = now(),
-                delivery_pin_hash = ?,
-                delivery_pin_salt = ?,
-                delivery_pin_expires_at = ?,
-                delivery_pin_attempts = 0
-            WHERE id = ? AND rider_id = ? AND status = 'READY'
-            """,
-            pin.hash(),
-            pin.salt(),
-            OffsetDateTime.ofInstant(pin.expiresAt(), ZoneOffset.UTC),
-            orderId,
-            riderId);
-        if (updated > 0) {
-            // Register cache update before OrderUpdatedEvent listener so SSE sees PIN strictly after commit.
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    pinService.putActivePin(orderId, pin.pin(), pin.expiresAt());
-                }
-            });
-        }
-        return updated;
-    }
-
-    private DeliveryOutcome deliverOrderWithPin(UUID orderId, UUID riderId, String rawPin) {
-        DeliveryOutcome result = txTemplate.execute(txStatus -> {
-            var rows = db.query("""
-                SELECT id, rider_id, status, delivery_pin_hash, delivery_pin_salt,
-                       delivery_pin_expires_at, delivery_pin_attempts
-                FROM orders
-                WHERE id = ?
-                FOR UPDATE
-                """, (rs, i) -> {
-                OffsetDateTime exp = rs.getObject("delivery_pin_expires_at", OffsetDateTime.class);
-                return new LockedDeliveryRow(
-                    rs.getObject("rider_id", UUID.class),
-                    rs.getString("status"),
-                    rs.getString("delivery_pin_hash"),
-                    rs.getString("delivery_pin_salt"),
-                    exp == null ? null : exp.toInstant(),
-                    rs.getInt("delivery_pin_attempts")
-                );
-            }, orderId);
-
-            if (rows.isEmpty()) {
-                return new DeliveryOutcome(DeliveryOutcomeType.NOT_FOUND, null, 0);
-            }
-            LockedDeliveryRow row = rows.get(0);
-            if (!riderId.equals(row.riderId())) {
-                return new DeliveryOutcome(DeliveryOutcomeType.FORBIDDEN, row.status(), row.attempts());
-            }
-            if (!"PICKED_UP".equals(row.status())) {
-                return new DeliveryOutcome(DeliveryOutcomeType.ILLEGAL_TRANSITION, row.status(), row.attempts());
-            }
-            if (row.pinHash() == null || row.pinSalt() == null) {
-                return new DeliveryOutcome(DeliveryOutcomeType.NO_ACTIVE_PIN, row.status(), row.attempts());
-            }
-            if (row.attempts() >= pinService.maxAttempts()) {
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override
-                    public void afterCommit() {
-                        pinService.evict(orderId);
-                    }
-                });
-                return new DeliveryOutcome(DeliveryOutcomeType.EXHAUSTED, row.status(), row.attempts());
-            }
-            if (row.expiresAt() == null || !row.expiresAt().isAfter(Instant.now())) {
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override
-                    public void afterCommit() {
-                        pinService.evict(orderId);
-                    }
-                });
-                return new DeliveryOutcome(DeliveryOutcomeType.EXPIRED, row.status(), row.attempts());
-            }
-
-            if (!pinService.matches(orderId, row.pinSalt(), row.pinHash(), rawPin)) {
-                Integer updatedAttempts = db.queryForObject("""
-                    UPDATE orders
-                    SET delivery_pin_attempts = delivery_pin_attempts + 1
-                    WHERE id = ? AND status = 'PICKED_UP'
-                    RETURNING delivery_pin_attempts
-                    """, Integer.class, orderId);
-                int after = updatedAttempts == null ? row.attempts() + 1 : updatedAttempts;
-                if (after >= pinService.maxAttempts()) {
-                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                        @Override
-                        public void afterCommit() {
-                            pinService.evict(orderId);
-                        }
-                    });
-                }
-                return new DeliveryOutcome(DeliveryOutcomeType.INVALID_PIN, row.status(), after);
-            }
-
-            // Lock order: orders (already held) -> riders (releaseRiderCapacity)
-            var deliveredRows = db.query("""
-                UPDATE orders
-                SET status = 'DELIVERED',
-                    delivered_at = now(),
-                    delivery_pin_hash = NULL,
-                    delivery_pin_salt = NULL,
-                    delivery_pin_expires_at = NULL
-                WHERE id = ? AND rider_id = ? AND status = 'PICKED_UP'
-                  AND delivery_pin_expires_at > now()
-                  AND delivery_pin_attempts < ?
-                RETURNING rider_id
-                """, (rs, i) -> new RiderAssignment(rs.getObject("rider_id", UUID.class)),
-                orderId, riderId, pinService.maxAttempts());
-            if (deliveredRows.isEmpty()) {
-                return new DeliveryOutcome(DeliveryOutcomeType.ILLEGAL_TRANSITION, row.status(), row.attempts());
-            }
-
-            releaseRiderCapacity(deliveredRows.get(0).riderId());
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    pinService.evict(orderId);
-                }
-            });
-            events.publishEvent(new OrderUpdatedEvent(orderId));
-            return new DeliveryOutcome(DeliveryOutcomeType.SUCCESS, "DELIVERED", row.attempts());
-        });
-        return result == null ? new DeliveryOutcome(DeliveryOutcomeType.ILLEGAL_TRANSITION, null, 0) : result;
     }
 
     private void checkRoleAndOwnership(OrderResponse order, AuthUser caller, OrderStatus target) {
@@ -402,9 +198,6 @@ public class OrderService {
     }
 
     private record RiderAssignment(UUID riderId) {}
-    private record LockedDeliveryRow(
-        UUID riderId, String status, String pinHash, String pinSalt, Instant expiresAt, int attempts
-    ) {}
 
     private boolean hasPendingOffer(UUID orderId, UUID riderId) {
         Integer count = db.queryForObject("""
@@ -414,26 +207,35 @@ public class OrderService {
         return count != null && count > 0;
     }
 
+    private int deliverOrder(UUID orderId, UUID riderId) {
+        var rows = db.query("""
+            UPDATE orders
+            SET status = 'DELIVERED', delivered_at = now()
+            WHERE id = ? AND rider_id = ? AND status = 'PICKED_UP'
+            RETURNING rider_id
+            """, (rs, i) -> new RiderAssignment(rs.getObject("rider_id", UUID.class)), orderId, riderId);
+        if (rows.isEmpty()) return 0;
+        releaseRiderCapacity(rows.get(0).riderId());
+        return 1;
+    }
+
     private int cancelOrder(UUID orderId, AuthUser caller, String reason) {
         List<RiderAssignment> rows = switch (caller.role()) {
             case "CUSTOMER" -> db.query("""
                 UPDATE orders
-                SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = ?,
-                    delivery_pin_hash = NULL, delivery_pin_salt = NULL, delivery_pin_expires_at = NULL
+                SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = ?
                 WHERE id = ? AND customer_id = ? AND status IN ('PLACED', 'ACCEPTED')
                 RETURNING rider_id
                 """, (rs, i) -> new RiderAssignment(rs.getObject("rider_id", UUID.class)), reason, orderId, caller.id());
             case "RESTAURANT" -> db.query("""
                 UPDATE orders
-                SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = ?,
-                    delivery_pin_hash = NULL, delivery_pin_salt = NULL, delivery_pin_expires_at = NULL
+                SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = ?
                 WHERE id = ? AND restaurant_id = ? AND status IN ('PLACED', 'ACCEPTED', 'READY')
                 RETURNING rider_id
                 """, (rs, i) -> new RiderAssignment(rs.getObject("rider_id", UUID.class)), reason, orderId, caller.id());
             case "ADMIN" -> db.query("""
                 UPDATE orders
-                SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = ?,
-                    delivery_pin_hash = NULL, delivery_pin_salt = NULL, delivery_pin_expires_at = NULL
+                SET status = 'CANCELLED', cancelled_at = now(), cancel_reason = ?
                 WHERE id = ? AND status IN ('PLACED', 'ACCEPTED', 'READY', 'PICKED_UP')
                 RETURNING rider_id
                 """, (rs, i) -> new RiderAssignment(rs.getObject("rider_id", UUID.class)), reason, orderId);
@@ -441,51 +243,12 @@ public class OrderService {
         };
         if (rows.isEmpty()) return 0;
 
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                pinService.evict(orderId);
-            }
-        });
-
-        List<UUID> touchedOrderIds = db.query("""
-            WITH base AS (
-                SELECT batch_id FROM offers
-                WHERE order_id = ? AND status IN ('PENDING', 'ACCEPTED')
-            ),
-            locked_offers AS (
-                SELECT id FROM offers
-                WHERE (order_id = ? AND status IN ('PENDING', 'ACCEPTED'))
-                   OR (batch_id IN (SELECT batch_id FROM base WHERE batch_id IS NOT NULL)
-                       AND status = 'PENDING'
-                       AND EXISTS (
-                           SELECT 1 FROM dispatch_batches b
-                           WHERE b.id = offers.batch_id AND b.status = 'PENDING'
-                       ))
-                ORDER BY id ASC
-                FOR UPDATE
-            ),
-            upd_offers AS (
-                UPDATE offers f
-                SET status = 'CANCELLED'
-                FROM locked_offers l
-                WHERE f.id = l.id AND f.status IN ('PENDING', 'ACCEPTED')
-                RETURNING f.order_id, f.batch_id
-            ),
-            upd_batch AS (
-                UPDATE dispatch_batches b
-                SET status = 'CANCELLED'
-                WHERE b.id IN (SELECT DISTINCT batch_id FROM upd_offers WHERE batch_id IS NOT NULL)
-                  AND b.status = 'PENDING'
-            )
-            SELECT order_id FROM upd_offers
-            """, (rs, i) -> rs.getObject("order_id", UUID.class), orderId, orderId);
-
-        for (UUID peerOrderId : touchedOrderIds) {
-            if (peerOrderId != null && !peerOrderId.equals(orderId)) {
-                events.publishEvent(new OrderReadyEvent(peerOrderId));
-            }
-        }
+        // Lock order matches acceptOffer: orders -> offers -> riders
+        db.update("""
+            UPDATE offers
+            SET status = 'CANCELLED'
+            WHERE order_id = ? AND status IN ('PENDING', 'ACCEPTED')
+            """, orderId);
         releaseRiderCapacity(rows.get(0).riderId());
         return 1;
     }
@@ -503,30 +266,20 @@ public class OrderService {
     }
 
     private Optional<OrderResponse> findById(UUID id) {
-        return findRowById(id).map(OrderRow::response);
-    }
-
-    private Optional<OrderRow> findRowById(UUID id) {
         var rows = db.query("""
             SELECT id, customer_id, restaurant_id, rider_id, status, total, paid_at,
                    delivery_lat, delivery_lng, items_json, created_at, accepted_at,
-                   ready_at, picked_up_at, delivered_at, cancelled_at, cancel_reason, request_hash,
-                   delivery_pin_expires_at, delivery_pin_attempts,
-                   (SELECT f.batch_id FROM offers f
-                    WHERE f.order_id = orders.id AND f.status IN ('PENDING', 'ACCEPTED')
-                    LIMIT 1) AS batch_id
+                   ready_at, picked_up_at, delivered_at, cancelled_at, cancel_reason, request_hash
             FROM orders WHERE id = ?
             """, (rs, i) -> mapRow(rs), id);
-        return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
+        return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0).response());
     }
 
-    private Optional<OrderRow> findRowByCustomerAndIdempotencyKey(UUID customerId, String idempotencyKey) {
+    private Optional<OrderRow> findByCustomerAndIdempotencyKey(UUID customerId, String idempotencyKey) {
         var rows = db.query("""
             SELECT id, customer_id, restaurant_id, rider_id, status, total, paid_at,
                    delivery_lat, delivery_lng, items_json, created_at, accepted_at,
-                   ready_at, picked_up_at, delivered_at, cancelled_at, cancel_reason, request_hash,
-                   delivery_pin_expires_at, delivery_pin_attempts,
-                   NULL::uuid AS batch_id
+                   ready_at, picked_up_at, delivered_at, cancelled_at, cancel_reason, request_hash
             FROM orders WHERE customer_id = ? AND idempotency_key = ?
             """, (rs, i) -> mapRow(rs), customerId, idempotencyKey);
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
@@ -540,7 +293,6 @@ public class OrderService {
         OffsetDateTime pickedUpAt = rs.getObject("picked_up_at", OffsetDateTime.class);
         OffsetDateTime deliveredAt = rs.getObject("delivered_at", OffsetDateTime.class);
         OffsetDateTime cancelledAt = rs.getObject("cancelled_at", OffsetDateTime.class);
-        OffsetDateTime pinExpiresAt = rs.getObject("delivery_pin_expires_at", OffsetDateTime.class);
 
         OrderResponse resp = new OrderResponse(
             rs.getObject("id", UUID.class),
@@ -560,26 +312,9 @@ public class OrderService {
             pickedUpAt == null ? null : pickedUpAt.toInstant(),
             deliveredAt == null ? null : deliveredAt.toInstant(),
             cancelledAt == null ? null : cancelledAt.toInstant(),
-            rs.getString("cancel_reason"),
-            rs.getObject("batch_id", UUID.class),
-            null,
-            null
+            rs.getString("cancel_reason")
         );
-        return new OrderRow(
-            resp,
-            rs.getString("request_hash"),
-            pinExpiresAt == null ? null : pinExpiresAt.toInstant(),
-            rs.getInt("delivery_pin_attempts")
-        );
-    }
-
-    private static OrderResponse withDeliveryPin(OrderResponse r, String pin, Instant expiresAt) {
-        return new OrderResponse(
-            r.id(), r.customerId(), r.restaurantId(), r.riderId(), r.status(), r.total(), r.paid(),
-            r.paidAt(), r.deliveryLat(), r.deliveryLng(), r.items(), r.createdAt(), r.acceptedAt(),
-            r.readyAt(), r.pickedUpAt(), r.deliveredAt(), r.cancelledAt(), r.cancelReason(), r.batchId(),
-            pin, expiresAt
-        );
+        return new OrderRow(resp, rs.getString("request_hash"));
     }
 
     private static BigDecimal normalizeMoney(BigDecimal value, String fieldName) {

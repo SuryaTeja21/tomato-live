@@ -313,10 +313,7 @@ class TrackingOpsAndSupportIntegrationTest {
         ping(rider, 12.9860, 77.6140);
         Thread.sleep(150);
 
-        String deliveryPin = mapper.readTree(get("/api/orders/" + orderId, customer.token()).body())
-            .get("delivery_pin").asText();
-        assertThat(post("/api/orders/" + orderId + "/status", rider.token(),
-            "{\"status\":\"DELIVERED\",\"delivery_pin\":\"" + deliveryPin + "\"}", Map.of()).statusCode())
+        assertThat(post("/api/orders/" + orderId + "/status", rider.token(), "{\"status\":\"DELIVERED\"}", Map.of()).statusCode())
             .isEqualTo(200);
 
         assertThat(streamClosed.await(5, TimeUnit.SECONDS)).isTrue();

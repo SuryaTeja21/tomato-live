@@ -1,7 +1,6 @@
 package com.tomato.riders;
 
 import com.fasterxml.jackson.annotation.JsonAlias;
-import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.constraints.DecimalMax;
 import jakarta.validation.constraints.DecimalMin;
@@ -38,8 +37,6 @@ public final class RiderDtos {
         @JsonProperty("offer_id") UUID offerId,
         @JsonProperty("order_id") UUID orderId,
         @JsonProperty("rider_id") UUID riderId,
-        String status,
-        @JsonInclude(JsonInclude.Include.NON_NULL) @JsonProperty("batch_id") UUID batchId,
-        @JsonInclude(JsonInclude.Include.NON_NULL) @JsonProperty("order_ids") List<UUID> orderIds
+        String status
     ) {}
 }

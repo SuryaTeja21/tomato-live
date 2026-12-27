@@ -365,7 +365,7 @@ class OrderAndPaymentIntegrationTest {
             {"status":"CANCELLED"}
             """, Map.of()).statusCode()).isEqualTo(403);
 
-        // Assigned rider picks up and delivers using customer's one-time delivery PIN
+        // Assigned rider picks up and delivers
         assertThat(post("/api/orders/" + o2Id + "/status", a.rider1Token(),
             """
             {"status":"PICKED_UP"}
@@ -375,12 +375,10 @@ class OrderAndPaymentIntegrationTest {
             """
             {"status":"CANCELLED"}
             """, Map.of()).statusCode()).isEqualTo(409);
-        String deliveryPin = mapper.readTree(get("/api/orders/" + o2Id, a.customer1Token()).body())
-            .get("delivery_pin").asText();
         assertThat(post("/api/orders/" + o2Id + "/status", a.rider1Token(),
             """
-            {"status":"DELIVERED","delivery_pin":"%s"}
-            """.formatted(deliveryPin), Map.of()).statusCode()).isEqualTo(200);
+            {"status":"DELIVERED"}
+            """, Map.of()).statusCode()).isEqualTo(200);
 
         // Terminal state cannot be cancelled even by admin -> 409
         assertThat(post("/api/orders/" + o2Id + "/status", a.adminToken(),
