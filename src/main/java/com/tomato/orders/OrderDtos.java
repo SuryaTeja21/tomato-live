@@ -2,6 +2,7 @@ package com.tomato.orders;
 
 import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
@@ -61,6 +62,7 @@ public final class OrderDtos {
         @JsonProperty("picked_up_at") Instant pickedUpAt,
         @JsonProperty("delivered_at") Instant deliveredAt,
         @JsonProperty("cancelled_at") Instant cancelledAt,
-        @JsonProperty("cancel_reason") String cancelReason
+        @JsonProperty("cancel_reason") String cancelReason,
+        @JsonInclude(JsonInclude.Include.NON_NULL) @JsonProperty("batch_id") UUID batchId
     ) {}
 }
