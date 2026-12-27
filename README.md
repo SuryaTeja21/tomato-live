@@ -134,8 +134,13 @@ All authenticated routes require `Authorization: Bearer <jwt>`. All errors use t
 
 ### Rider Locations & Dispatch
 - **`POST /api/riders/:id/location`** (`RIDER` owner): `{"lat": 12.9716, "lng": 77.5946}`. Updates Redis `GEO` (`riders:geo`) + last-seen `ZSET` (`riders:last_seen`); silent > `60s` goes offline.
-- **`GET /api/riders/:id/offers`** (`RIDER` owner or `ADMIN`): returns `{"offers":[{"offer_id","order_id","expires_at"}]}`.
+- **`GET /api/riders/:id/offers`** (`RIDER` owner or `ADMIN`): returns `{"offers":[{"offer_id","order_id"}]}`.
 - **`POST /api/riders/:id/offers/:offerId/accept`** (`RIDER` owner): empty body or `{}`. Atomically updates `orders`, `offers`, and `riders.active_orders` in strict `orders → offers → riders` lock order; rejects expired offers (`> 30s`) with `409`.
+
+### Rate Limiting (Per-Instance In-Memory)
+- **`/api/auth/**`**: `30` requests/minute per client IP (`CF-Connecting-IP` → first entry of `X-Forwarded-For` → `remoteAddr`).
+- **`/api/support/ask`**: `20` requests/minute per authenticated customer (`JWT sub`).
+- Exceeding either limit returns `429 Too Many Requests` with `Retry-After` (seconds) and `{"error":{"code":"TOO_MANY_REQUESTS","message":"..."}}`. No other routes are rate-limited. Note: state is in-memory per application instance.
 
 ### Live Tracking (SSE), Ops Delays & AI Support
 - **`GET /api/orders/:id/track`** (`CUSTOMER` owner only, `text/event-stream`):
@@ -157,7 +162,7 @@ Requires Docker Postgres and Redis running (`docker compose up -d`):
 ```bash
 mvn test
 ```
-Runs 14 integration tests across [OrderAndPaymentIntegrationTest.java](src/test/java/com/tomato/OrderAndPaymentIntegrationTest.java), [DispatchIntegrationTest.java](src/test/java/com/tomato/DispatchIntegrationTest.java), [DispatchIdleAndScaleToZeroTest.java](src/test/java/com/tomato/DispatchIdleAndScaleToZeroTest.java), and [TrackingOpsAndSupportIntegrationTest.java](src/test/java/com/tomato/TrackingOpsAndSupportIntegrationTest.java) covering parallel idempotency races, conditional state transitions, webhook tampering/replay, 60s offline detection, 30s offer expiry + late accept + recovery sweep, idle-skipping sweeps + startup recovery + concurrent flag races, parallel accept & `cancel-during-accept` races, SSE connection-pool safety, ops delay classification, and Gemini multi-turn tool calling (`thoughtSignature` + anti-hallucination + fallback).
+Runs 16 integration tests across [OrderAndPaymentIntegrationTest.java](src/test/java/com/tomato/OrderAndPaymentIntegrationTest.java), [DispatchIntegrationTest.java](src/test/java/com/tomato/DispatchIntegrationTest.java), [DispatchIdleAndScaleToZeroTest.java](src/test/java/com/tomato/DispatchIdleAndScaleToZeroTest.java), [TrackingOpsAndSupportIntegrationTest.java](src/test/java/com/tomato/TrackingOpsAndSupportIntegrationTest.java), and [RateLimitIntegrationTest.java](src/test/java/com/tomato/RateLimitIntegrationTest.java) covering parallel idempotency races, conditional state transitions, webhook tampering/replay, 60s offline detection, 30s offer expiry + late accept + recovery sweep, idle-skipping sweeps + startup recovery + concurrent flag races, parallel accept & `cancel-during-accept` races, SSE connection-pool safety, ops delay classification, Gemini multi-turn tool calling (`thoughtSignature` + anti-hallucination + fallback), and per-route rate limiting.
 
 ### Run the 200-Order / 100-Moving-Rider Simulator
 ```bash
@@ -187,7 +192,7 @@ Measured locally against the Dockerized app (`Dockerfile` + Compose Postgres 16 
 - [x] **G2** Standalone 200-order / 100-moving-rider simulator ([scripts/simulate.mjs](scripts/simulate.mjs))
 - [ ] **Bonus** Route batching (2 orders per route) — not implemented
 - [ ] **Bonus** Surge-aware assignment — not implemented
-- [ ] **Bonus** Per-route rate limiting — not implemented
+- [x] **Bonus** Per-route rate limiting — per-instance in-memory sliding window on `/api/auth/**` (30/min per IP) and `/api/support/ask` (20/min per user)
 
 ---
 

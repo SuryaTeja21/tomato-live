@@ -225,7 +225,7 @@ public class DispatchService {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Rider not found");
         }
         List<OfferSummary> offers = db.query("""
-            SELECT f.id AS offer_id, f.order_id, f.expires_at
+            SELECT f.id AS offer_id, f.order_id
             FROM offers f
             JOIN orders o ON o.id = f.order_id
             WHERE f.rider_id = ?
@@ -236,8 +236,7 @@ public class DispatchService {
             ORDER BY f.created_at ASC
             """, (rs, i) -> new OfferSummary(
             rs.getObject("offer_id", UUID.class),
-            rs.getObject("order_id", UUID.class),
-            rs.getObject("expires_at", OffsetDateTime.class).toInstant()
+            rs.getObject("order_id", UUID.class)
         ), riderId);
         return new RiderOffersResponse(offers);
     }

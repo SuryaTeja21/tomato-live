@@ -47,3 +47,6 @@ app:
     openai-model: ${LLM_OPENAI_MODEL:gpt-4o-mini}
     openai-base-url: ${LLM_OPENAI_BASE_URL:https://api.openai.com}
     timeout-ms: ${LLM_TIMEOUT_MS:10000}
+  rate-limit:
+    auth-per-minute: ${RATE_LIMIT_AUTH_PER_MIN:30}
+    support-per-minute: ${RATE_LIMIT_SUPPORT_PER_MIN:20}

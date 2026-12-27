@@ -9,6 +9,9 @@ const TOTAL_CUSTOMERS = Number(process.env.CUSTOMERS || 50);
 const RIDER_CAPACITY = Number(process.env.RIDER_CAPACITY || 2);
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || 'whsec_aiopen_r2_test';
 const ORDER_CONCURRENCY = Number(process.env.CONCURRENCY || 20);
+const RIDER_CONCURRENCY = Number(process.env.RIDER_CONCURRENCY || 25);
+const PING_INTERVAL_MS = Number(process.env.PING_INTERVAL_MS || 1500);
+const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 120);
 const TIMEOUT_MS = Number(process.env.TIMEOUT_MS || 120000);
 
 const CENTER = { lat: 12.9716, lng: 77.5946 };
@@ -106,8 +109,8 @@ async function main() {
   const riderAssignedOrder = new Map();
   let stopBackground = false;
 
-  // Initial location ping for all 100 riders so all start online in Redis GEO + ZSET
-  await mapLimit(riders, 25, async r => {
+  // Initial location ping for all riders so all start online in Redis GEO + ZSET
+  await mapLimit(riders, RIDER_CONCURRENCY, async r => {
     const res = await api(`/api/riders/${r.id}/location`, {
       method: 'POST', token: r.token, body: { lat: r.lat, lng: r.lng },
     });
@@ -115,10 +118,10 @@ async function main() {
     else stats.errors.push(`Initial ping ${r.id}: ${res.status}`);
   });
 
-  // Background loop: continuously move all 100 riders & ping every ~1.5s
+  // Background loop: continuously move all riders & ping periodically
   const moverLoop = (async () => {
     while (!stopBackground) {
-      await mapLimit(riders, 25, async r => {
+      await mapLimit(riders, RIDER_CONCURRENCY, async r => {
         if (stopBackground) return;
         r.lat += r.dLat;
         r.lng += r.dLng;
@@ -129,7 +132,7 @@ async function main() {
         });
         if (res.status === 200) stats.locationPings++;
       });
-      await sleep(1500);
+      await sleep(PING_INTERVAL_MS);
     }
   })();
 
@@ -137,7 +140,7 @@ async function main() {
   const riderOfferLoop = (async () => {
     const inFlightDeliveries = [];
     while (!stopBackground && stats.ordersDelivered < TOTAL_ORDERS) {
-      await mapLimit(riders, 25, async r => {
+      await mapLimit(riders, RIDER_CONCURRENCY, async r => {
         if (stopBackground) return;
         if (r.activeOrders.size >= RIDER_CAPACITY) return;
         const offersRes = await api(`/api/riders/${r.id}/offers`, { token: r.token });
@@ -175,7 +178,7 @@ async function main() {
                 stats.errors.push(`PICKED_UP failed ${offer.order_id}: ${pick.status} ${pick.text}`);
                 return;
               }
-              await sleep(120);
+              await sleep(POLL_INTERVAL_MS);
               const meta = orderState.get(offer.order_id);
               if (meta) {
                 r.lat = (r.lat + meta.deliveryLat) / 2;
@@ -202,7 +205,7 @@ async function main() {
           })());
         }
       });
-      await sleep(120);
+      await sleep(POLL_INTERVAL_MS);
     }
     await Promise.allSettled(inFlightDeliveries);
   })();
@@ -276,7 +279,8 @@ async function main() {
 
   // Verify final DB/API state of every created order
   const statusCounts = {};
-  await mapLimit([...orderState.values()], 25, async meta => {
+  let unassignedOrders = 0;
+  await mapLimit([...orderState.values()], RIDER_CONCURRENCY, async meta => {
     const res = await api(`/api/orders/${meta.orderId}`, { token: meta.customerToken });
     if (res.status !== 200) {
       stats.errors.push(`Final GET ${meta.orderId}: ${res.status}`);
@@ -285,6 +289,7 @@ async function main() {
     const st = res.json.status;
     statusCounts[st] = (statusCounts[st] || 0) + 1;
     if (!res.json.rider_id) {
+      unassignedOrders++;
       stats.errors.push(`Order ${meta.orderId} missing rider_id`);
     }
   });
@@ -297,6 +302,7 @@ async function main() {
     orders_ready: stats.ordersReady,
     offers_accepted: stats.offersAccepted,
     orders_delivered: stats.ordersDelivered,
+    unassigned_orders: unassignedOrders,
     final_status_counts: statusCounts,
     location_pings_sent: stats.locationPings,
     double_assignments: stats.doubleAssignments,

@@ -25,8 +25,7 @@ public final class RiderDtos {
 
     public record OfferSummary(
         @JsonProperty("offer_id") UUID offerId,
-        @JsonProperty("order_id") UUID orderId,
-        @JsonProperty("expires_at") Instant expiresAt
+        @JsonProperty("order_id") UUID orderId
     ) {}
 
     public record RiderOffersResponse(

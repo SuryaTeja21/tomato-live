@@ -237,6 +237,9 @@ class DispatchIntegrationTest {
         List<JsonNode> offers = waitForOffers(riderFartherOnline, 1, 5000);
         assertThat(offers).hasSize(1);
         assertThat(offers.get(0).get("order_id").asText()).isEqualTo(orderId.toString());
+        List<String> offerFields = new ArrayList<>();
+        offers.get(0).fieldNames().forEachRemaining(offerFields::add);
+        assertThat(offerFields).containsExactlyInAnyOrder("offer_id", "order_id");
 
         assertThat(mapper.readTree(get("/api/riders/" + riderNearOffline.id() + "/offers", riderNearOffline.token()).body())
             .get("offers")).isEmpty();
