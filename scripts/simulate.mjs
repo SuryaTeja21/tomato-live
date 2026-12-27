@@ -188,8 +188,13 @@ async function main() {
                 });
                 stats.locationPings++;
               }
+              let deliveryPin = null;
+              if (meta?.customerToken) {
+                const detailRes = await api(`/api/orders/${offer.order_id}`, { token: meta.customerToken });
+                deliveryPin = detailRes.json?.delivery_pin || null;
+              }
               const deliv = await api(`/api/orders/${offer.order_id}/status`, {
-                method: 'POST', token: r.token, body: { status: 'DELIVERED' },
+                method: 'POST', token: r.token, body: { status: 'DELIVERED', delivery_pin: deliveryPin },
               });
               if (deliv.status === 200) {
                 stats.ordersDelivered++;

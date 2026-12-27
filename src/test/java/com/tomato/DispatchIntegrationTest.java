@@ -403,7 +403,10 @@ class DispatchIntegrationTest {
         // 3. Capacity release on delivery (order1)
         assertThat(post("/api/orders/" + order1 + "/status", rider.token(), "{\"status\":\"PICKED_UP\"}", Map.of())
             .statusCode()).isEqualTo(200);
-        assertThat(post("/api/orders/" + order1 + "/status", rider.token(), "{\"status\":\"DELIVERED\"}", Map.of())
+        String deliveryPin1 = mapper.readTree(get("/api/orders/" + order1, customer.token()).body())
+            .get("delivery_pin").asText();
+        assertThat(post("/api/orders/" + order1 + "/status", rider.token(),
+            "{\"status\":\"DELIVERED\",\"delivery_pin\":\"" + deliveryPin1 + "\"}", Map.of())
             .statusCode()).isEqualTo(200);
         assertThat(db.queryForObject("SELECT active_orders FROM riders WHERE user_id = ?", Integer.class, rider.id()))
             .isEqualTo(1);
@@ -536,8 +539,10 @@ class DispatchIntegrationTest {
                             if (acc.statusCode() == 200) {
                                 post("/api/orders/" + orderId + "/status", rider.token(),
                                     "{\"status\":\"PICKED_UP\"}", Map.of());
+                                String pin = mapper.readTree(get("/api/orders/" + orderId, customer.token()).body())
+                                    .get("delivery_pin").asText();
                                 var del = post("/api/orders/" + orderId + "/status", rider.token(),
-                                    "{\"status\":\"DELIVERED\"}", Map.of());
+                                    "{\"status\":\"DELIVERED\",\"delivery_pin\":\"" + pin + "\"}", Map.of());
                                 if (del.statusCode() == 200) {
                                     delivered.add(orderId);
                                 }
