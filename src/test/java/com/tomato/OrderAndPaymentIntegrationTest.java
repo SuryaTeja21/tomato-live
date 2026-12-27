@@ -558,4 +558,78 @@ class OrderAndPaymentIntegrationTest {
         assertThat(apiJson.get("paths").has("/api/orders/{id}/status")).isTrue();
         assertThat(apiJson.get("paths").has("/api/payments/webhook")).isTrue();
     }
+
+    @Test
+    void requestFlexibilityComputedTotalAliasesAndCaseInsensitiveStatus() throws Exception {
+        Actors a = createActors();
+
+        // Reject when neither total nor items is supplied, or empty items without total
+        assertThat(post("/api/orders", a.customer1Token(),
+            "{\"restaurant_id\":\"" + a.restaurant1Id() + "\"}",
+            Map.of("Idempotency-Key", "notot-" + UUID.randomUUID())).statusCode()).isEqualTo(400);
+        assertThat(post("/api/orders", a.customer1Token(),
+            "{\"restaurant_id\":\"" + a.restaurant1Id() + "\",\"items\":[]}",
+            Map.of("Idempotency-Key", "emptyit-" + UUID.randomUUID())).statusCode()).isEqualTo(400);
+
+        // Compute total with BigDecimal from items + accept camelCase & item aliases + idempotency
+        String idem = "flex-" + UUID.randomUUID();
+        String itemsBody = """
+            {
+              "restaurantId": "%s",
+              "deliveryLat": 12.9800,
+              "deliveryLng": 77.6100,
+              "items": [
+                {"title": "Masala Dosa", "qty": 2, "unit_price": 75.25},
+                {"name": "Filter Coffee", "quantity": 1, "price": 49.50}
+              ]
+            }
+            """.formatted(a.restaurant1Id());
+        var createdRes = post("/api/orders", a.customer1Token(), itemsBody, Map.of("Idempotency-Key", idem));
+        assertThat(createdRes.statusCode()).isEqualTo(201);
+        JsonNode created = mapper.readTree(createdRes.body());
+        UUID orderId = UUID.fromString(created.get("id").asText());
+        assertThat(created.get("total").decimalValue()).isEqualByComparingTo("200.00");
+        assertThat(created.get("delivery_lat").asDouble()).isEqualTo(12.9800);
+        assertThat(created.get("delivery_lng").asDouble()).isEqualTo(77.6100);
+
+        // Same key & body -> 200 same order; different quantity -> 409
+        var replay = post("/api/orders", a.customer1Token(), itemsBody, Map.of("Idempotency-Key", idem));
+        assertThat(replay.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(replay.body()).get("id").asText()).isEqualTo(orderId.toString());
+
+        String diffBody = itemsBody.replace("\"qty\": 2", "\"qty\": 3");
+        assertThat(post("/api/orders", a.customer1Token(), diffBody, Map.of("Idempotency-Key", idem)).statusCode())
+            .isEqualTo(409);
+
+        // Pay order, then transition with lowercase status
+        String wh = """
+            {"id":"evt_flex_%s","type":"payment.succeeded","data":{"order_id":"%s","amount":200.00}}
+            """.formatted(UUID.randomUUID(), orderId);
+        assertThat(post("/api/payments/webhook", null, wh,
+            Map.of("X-Signature", signWebhook(Instant.now().getEpochSecond(), wh))).statusCode()).isEqualTo(200);
+
+        var acc = post("/api/orders/" + orderId + "/status", a.restaurant1Token(),
+            "{\"status\":\"accepted\"}", Map.of());
+        assertThat(acc.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(acc.body()).get("status").asText()).isEqualTo("ACCEPTED");
+
+        // Rider location aliases (latitude/longitude & lat/lon) + eval riderCapacity alias & max 10 limit preserved
+        var evalOk = post("/api/eval/actors", null,
+            "{\"riders\":1,\"restaurants\":0,\"customers\":0,\"near\":{\"lat\":12.97,\"lng\":77.59},\"riderCapacity\":3}",
+            Map.of());
+        assertThat(evalOk.statusCode()).isEqualTo(200);
+        JsonNode riderJson = mapper.readTree(evalOk.body()).get("riders").get(0);
+        assertThat(riderJson.get("capacity").asInt()).isEqualTo(3);
+
+        assertThat(post("/api/eval/actors", null,
+            "{\"riders\":1,\"near\":{\"lat\":12.97,\"lng\":77.59},\"rider_capacity\":20}",
+            Map.of()).statusCode()).isEqualTo(400);
+
+        String rId = riderJson.get("id").asText();
+        String rTok = riderJson.get("token").asText();
+        assertThat(post("/api/riders/" + rId + "/location", rTok,
+            "{\"latitude\":12.9716,\"longitude\":77.5946}", Map.of()).statusCode()).isEqualTo(200);
+        assertThat(post("/api/riders/" + rId + "/location", rTok,
+            "{\"lat\":12.9720,\"lon\":77.5950}", Map.of()).statusCode()).isEqualTo(200);
+    }
 }

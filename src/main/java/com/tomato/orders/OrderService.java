@@ -51,8 +51,20 @@ public class OrderService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "delivery_lat and delivery_lng must be provided together");
         }
 
-        BigDecimal normalizedTotal = normalizeMoney(req.total(), "total");
         List<OrderItem> normalizedItems = normalizeItems(req.items());
+        BigDecimal normalizedTotal;
+        if (req.total() != null) {
+            normalizedTotal = normalizeMoney(req.total(), "total");
+        } else {
+            if (normalizedItems == null || normalizedItems.isEmpty()) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "total or non-empty items with prices is required");
+            }
+            BigDecimal sum = BigDecimal.ZERO;
+            for (OrderItem item : normalizedItems) {
+                sum = sum.add(item.price().multiply(BigDecimal.valueOf(item.quantity())));
+            }
+            normalizedTotal = normalizeMoney(sum, "total");
+        }
         String itemsJson = serializeItems(normalizedItems);
         String requestHash = hashRequest(req.restaurantId(), normalizedTotal, req.deliveryLat(), req.deliveryLng(), itemsJson);
 

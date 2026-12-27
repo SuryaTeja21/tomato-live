@@ -1,5 +1,6 @@
 package com.tomato.eval;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.tomato.auth.UserService;
 import jakarta.validation.Valid;
@@ -23,7 +24,7 @@ public class EvalController {
                    @Min(0) @Max(500) int restaurants,
                    @Min(0) @Max(500) int customers,
                    @NotNull @Valid Point near,
-                   @JsonProperty("rider_capacity") @Min(1) @Max(10) Integer riderCapacity) {}
+                   @JsonProperty("rider_capacity") @JsonAlias("riderCapacity") @Min(1) @Max(10) Integer riderCapacity) {}
 
     @PostMapping("/api/eval/actors")
     Map<String, Object> actors(@Valid @RequestBody Request r) {

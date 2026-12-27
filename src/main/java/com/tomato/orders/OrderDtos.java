@@ -1,31 +1,40 @@
 package com.tomato.orders;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
+import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 public final class OrderDtos {
     private OrderDtos() {}
 
     public enum OrderStatus {
-        PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED
+        PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED;
+
+        @JsonCreator
+        public static OrderStatus fromJson(String value) {
+            if (value == null) return null;
+            return OrderStatus.valueOf(value.trim().toUpperCase(Locale.ROOT));
+        }
     }
 
     public record OrderItem(
-        @NotBlank String name,
-        @Min(1) @Max(100) int quantity,
-        @NotNull @DecimalMin("0.01") BigDecimal price
+        @NotBlank @JsonAlias("title") String name,
+        @Min(1) @Max(100) @JsonAlias("qty") int quantity,
+        @NotNull @DecimalMin("0.01") @JsonAlias({"unit_price", "unitPrice"}) BigDecimal price
     ) {}
 
     public record CreateOrderRequest(
-        @NotNull @JsonProperty("restaurant_id") UUID restaurantId,
-        @NotNull @DecimalMin("0.01") BigDecimal total,
-        @JsonProperty("delivery_lat") @DecimalMin("-90") @DecimalMax("90") Double deliveryLat,
-        @JsonProperty("delivery_lng") @DecimalMin("-180") @DecimalMax("180") Double deliveryLng,
+        @NotNull @JsonProperty("restaurant_id") @JsonAlias("restaurantId") UUID restaurantId,
+        @DecimalMin("0.01") BigDecimal total,
+        @JsonProperty("delivery_lat") @JsonAlias("deliveryLat") @DecimalMin("-90") @DecimalMax("90") Double deliveryLat,
+        @JsonProperty("delivery_lng") @JsonAlias("deliveryLng") @DecimalMin("-180") @DecimalMax("180") Double deliveryLng,
         @Valid List<OrderItem> items
     ) {}
 

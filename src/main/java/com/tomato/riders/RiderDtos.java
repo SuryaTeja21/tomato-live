@@ -1,5 +1,6 @@
 package com.tomato.riders;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.constraints.DecimalMax;
 import jakarta.validation.constraints.DecimalMin;
@@ -12,8 +13,8 @@ public final class RiderDtos {
     private RiderDtos() {}
 
     public record LocationPingRequest(
-        @NotNull @DecimalMin("-90") @DecimalMax("90") Double lat,
-        @NotNull @DecimalMin("-180") @DecimalMax("180") Double lng
+        @NotNull @JsonAlias("latitude") @DecimalMin("-90") @DecimalMax("90") Double lat,
+        @NotNull @JsonAlias({"longitude", "lon"}) @DecimalMin("-180") @DecimalMax("180") Double lng
     ) {}
 
     public record LocationPingResponse(
