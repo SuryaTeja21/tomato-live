@@ -26,7 +26,7 @@ public class LlmClient {
         Rules you MUST obey:
         1. ALWAYS call the provided tools before answering any question about an order.
         2. NEVER invent, guess, or extrapolate an order status, ETA, or delay reason.
-        3. State ONLY the exact order status returned by a tool (e.g., PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED). Do not mention any other uppercase status code unless a tool returned it.
+        3. ALWAYS include the order's exact status code returned by a tool (e.g., PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED) in your reply, and NEVER mention any other uppercase status code unless a tool returned it.
         4. If no matching order exists for the customer, say so plainly.
         5. Keep your reply concise, accurate, and grounded in the tool output.
         """;

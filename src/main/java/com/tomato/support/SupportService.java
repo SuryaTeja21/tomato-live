@@ -138,7 +138,14 @@ public class SupportService {
             String upper = answer.toUpperCase(Locale.ROOT);
             boolean mentionsObserved = trace.observedStatuses.stream()
                 .anyMatch(s -> upper.contains(s) || upper.contains(s.replace('_', ' ')));
-            if (!mentionsObserved) {
+            boolean groundedDelayReply = trace.toolsCalled.contains("get_order_delay_analysis")
+                && trace.resolvedDelayReason != null
+                && !answer.isBlank()
+                && (upper.contains("DELAY") || upper.contains("LATE") || upper.contains("EXPIRE")
+                    || upper.contains("ON_TIME") || upper.contains("ON TIME")
+                    || upper.contains(trace.resolvedDelayReason)
+                    || upper.contains(trace.resolvedDelayReason.replace('_', ' ')));
+            if (!mentionsObserved && !groundedDelayReply) {
                 return false;
             }
         }

@@ -448,6 +448,31 @@ class TrackingOpsAndSupportIntegrationTest {
         assertThat(askJson.get("answer").asText()).contains("ACCEPTED").contains("KITCHEN_PREP_DELAY");
         assertThat(askJson.get("tools_called").toString()).contains("get_order_status").contains("get_order_delay_analysis");
 
+        // 1b. "Why is it late?" delay explanation grounded via get_order_delay_analysis even when answer omits literal status token
+        MOCK_LLM_HANDLER.set(req -> {
+            JsonNode contents = req.get("contents");
+            if (contents.size() == 1) {
+                return new MockResponse(200, """
+                    {"candidates":[{"content":{"role":"model","parts":[
+                      {"functionCall":{"name":"get_order_delay_analysis","args":{"order_id":"%s"}}}
+                    ]}}]}
+                    """.formatted(c1Order));
+            }
+            return new MockResponse(200, """
+                {"candidates":[{"content":{"role":"model","parts":[
+                  {"text":"Your order is delayed due to kitchen preparation taking longer than expected."}
+                ]}}]}
+                """);
+        });
+
+        var lateExplainRes = post("/api/support/ask", customer1.token(),
+            "{\"question\":\"Why is it late?\",\"order_id\":\"" + c1Order + "\"}", Map.of());
+        assertThat(lateExplainRes.statusCode()).isEqualTo(200);
+        JsonNode lateExplainJson = mapper.readTree(lateExplainRes.body());
+        assertThat(lateExplainJson.get("fallback").asBoolean()).isFalse();
+        assertThat(lateExplainJson.get("status").asText()).isEqualTo("ACCEPTED");
+        assertThat(lateExplainJson.get("delay_reason").asText()).isEqualTo("KITCHEN_PREP_DELAY");
+
         // 2. Prompt injection via question trying to read customer2's order_id via tool call
         MOCK_LLM_HANDLER.set(req -> {
             JsonNode contents = req.get("contents");
