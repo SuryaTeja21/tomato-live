@@ -570,4 +570,37 @@ class DispatchIntegrationTest {
         }
         assertThat(streamSize).isLessThanOrEqualTo(streamBefore);
     }
+
+    @Test
+    void fallsBackBeyondPrimaryNearestCandidatesWhenClosest25AreFull() throws Exception {
+        double lat = 13.0827, lng = 80.2707;
+        Actor customer = createActor("CUSTOMER", lat, lng, 0);
+        Actor restaurant = createActor("RESTAURANT", lat, lng, 0);
+
+        List<Actor> closeRiders = new ArrayList<>();
+        for (int i = 0; i < 25; i++) {
+            Actor r = createActor("RIDER", lat, lng, 1);
+            closeRiders.add(r);
+            ping(r, lat + 0.0005, lng);
+            // Saturate all 25 nearest riders at full capacity (1/1)
+            db.update("UPDATE riders SET active_orders = 1 WHERE user_id = ?", r.id());
+        }
+        Actor farFreeRider = createActor("RIDER", lat, lng, 1);
+        ping(farFreeRider, lat + 0.02, lng);
+
+        UUID orderId = createPaidAcceptedAndReadyOrder(customer, restaurant, 140.00);
+        UUID offerId = waitForOfferForOrder(farFreeRider, orderId, 5000);
+        assertThat(offerId).isNotNull();
+
+        assertThat(post("/api/riders/" + farFreeRider.id() + "/offers/" + offerId + "/accept",
+            farFreeRider.token(), "", Map.of()).statusCode()).isEqualTo(200);
+        assertThat(post("/api/orders/" + orderId + "/status", farFreeRider.token(),
+            "{\"status\":\"PICKED_UP\"}", Map.of()).statusCode()).isEqualTo(200);
+        assertThat(post("/api/orders/" + orderId + "/status", farFreeRider.token(),
+            "{\"status\":\"DELIVERED\"}", Map.of()).statusCode()).isEqualTo(200);
+        // Clean up active_orders set by test
+        for (Actor r : closeRiders) {
+            db.update("UPDATE riders SET active_orders = 0 WHERE user_id = ?", r.id());
+        }
+    }
 }

@@ -205,4 +205,46 @@ class DispatchIdleAndScaleToZeroTest {
         dispatchService.expirePendingOffers();
         assertThat(dispatchService.isOfferWorkPending()).isFalse();
     }
+
+    @Test
+    void emptyOfferPollsSkipDbAfterVerificationWhileRestartAndConcurrentOffersQueryDb() {
+        UUID riderId = userService.create("RIDER", null, null, 15.1, 75.1, 2);
+        createdRiders.add(riderId);
+
+        // Startup/restart state is unknown, so first poll must query DB
+        dispatchService.runStartupRecoverySweep();
+        clearInvocations(db);
+        assertThat(dispatchService.getOffersForRider(riderId).offers()).isEmpty();
+        verify(db, atLeastOnce()).query(contains("FROM offers f"), any(RowMapper.class), eq(riderId));
+
+        // Subsequent empty polls skip DB completely
+        clearInvocations(db);
+        assertThat(dispatchService.getOffersForRider(riderId).offers()).isEmpty();
+        assertThat(dispatchService.getOffersForRider(riderId).offers()).isEmpty();
+        verifyNoInteractions(db);
+
+        // Unknown state after another restart clears cache and queries DB again
+        dispatchService.runStartupRecoverySweep();
+        clearInvocations(db);
+        assertThat(dispatchService.getOffersForRider(riderId).offers()).isEmpty();
+        verify(db, atLeastOnce()).query(contains("FROM offers f"), any(RowMapper.class), eq(riderId));
+
+        // Race: a concurrent offer arrives while an empty SELECT runs -> must NOT cache knownEmpty=true
+        dispatchService.runStartupRecoverySweep();
+        AtomicBoolean offerRaceFired = new AtomicBoolean(false);
+        doAnswer(inv -> {
+            Object res = inv.callRealMethod();
+            if (offerRaceFired.compareAndSet(false, true)) {
+                dispatchService.markRiderOfferPending(riderId);
+            }
+            return res;
+        }).when(db).query(contains("FROM offers f"), any(RowMapper.class), eq(riderId));
+
+        assertThat(dispatchService.getOffersForRider(riderId).offers()).isEmpty();
+        reset(db);
+        clearInvocations(db);
+        // Next poll MUST still query DB instead of hiding the concurrent new offer
+        assertThat(dispatchService.getOffersForRider(riderId).offers()).isEmpty();
+        verify(db, atLeastOnce()).query(contains("FROM offers f"), any(RowMapper.class), eq(riderId));
+    }
 }
