@@ -50,9 +50,7 @@ public class DispatchService {
     private final double radiusKm;
     private final long retryCooldownMs;
     private final long streamMaxLen;
-    private final int primaryCandidateLimit;
     private final Set<UUID> verifiedRiders = ConcurrentHashMap.newKeySet();
-    private final ConcurrentHashMap<UUID, RiderPollState> riderPollStates = new ConcurrentHashMap<>();
     private final ReentrantLock[] riderLocks = createRiderLocks();
     private final AtomicBoolean recoveryKickScheduled = new AtomicBoolean(false);
     private final ScheduledExecutorService wakeExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -77,8 +75,7 @@ public class DispatchService {
             @Value("${app.dispatch.offer-ttl-ms:30000}") long offerTtlMs,
             @Value("${app.dispatch.radius-km:15.0}") double radiusKm,
             @Value("${app.dispatch.retry-cooldown-ms:5000}") long retryCooldownMs,
-            @Value("${app.dispatch.stream-maxlen:10000}") long streamMaxLen,
-            @Value("${app.dispatch.primary-candidate-limit:25}") int primaryCandidateLimit) {
+            @Value("${app.dispatch.stream-maxlen:10000}") long streamMaxLen) {
         this.db = db;
         this.redis = redis;
         this.locations = locations;
@@ -87,7 +84,6 @@ public class DispatchService {
         this.radiusKm = radiusKm;
         this.retryCooldownMs = retryCooldownMs;
         this.streamMaxLen = Math.max(100, streamMaxLen);
-        this.primaryCandidateLimit = Math.max(1, primaryCandidateLimit);
     }
 
     @PreDestroy
@@ -97,19 +93,10 @@ public class DispatchService {
 
     @EventListener(ApplicationReadyEvent.class)
     public void runStartupRecoverySweep() {
-        riderPollStates.clear();
         markOfferWorkPending();
         markReadyWorkPending();
         expirePendingOffers();
         recoveryAndPruneSweep();
-    }
-
-    public void markRiderOfferPending(UUID riderId) {
-        RiderPollState state = riderPollStates.computeIfAbsent(riderId, k -> new RiderPollState());
-        synchronized (state) {
-            state.gen++;
-            state.knownEmpty = false;
-        }
     }
 
     public void markOfferWorkPending() {
@@ -249,38 +236,10 @@ public class DispatchService {
         }
 
         UUID[] candidateArray = orderedCandidates.toArray(UUID[]::new);
-        int split = Math.min(primaryCandidateLimit, candidateArray.length);
-        UUID[] primary = (split == candidateArray.length)
-            ? candidateArray
-            : Arrays.copyOfRange(candidateArray, 0, split);
-        int outcome = tryAssignFromCandidates(orderId, primary);
-        if (outcome == 1) {
-            markOfferWorkPending();
-            return true;
-        }
-        if (outcome < 0) {
-            return false;
-        }
-
-        if (split < candidateArray.length) {
-            UUID[] fallback = Arrays.copyOfRange(candidateArray, split, candidateArray.length);
-            int fallbackOutcome = tryAssignFromCandidates(orderId, fallback);
-            if (fallbackOutcome == 1) {
-                markOfferWorkPending();
-                return true;
-            }
-            if (fallbackOutcome < 0) {
-                return false;
-            }
-        }
-        markReadyWorkPending();
-        return false;
-    }
-
-    private int tryAssignFromCandidates(UUID orderId, UUID[] candidateSubset) {
-        List<UUID> freeOrdered = findFreeCandidatesInOrder(candidateSubset);
+        List<UUID> freeOrdered = findFreeCandidatesInOrder(candidateArray);
         if (freeOrdered.isEmpty()) {
-            return 0;
+            markReadyWorkPending();
+            return false;
         }
 
         List<UUID> deferredLocked = new ArrayList<>();
@@ -292,7 +251,11 @@ public class DispatchService {
             }
             try {
                 int outcome = tryInsertOfferUnderLock(orderId, candidateId);
-                if (outcome != 0) return outcome;
+                if (outcome == 1) {
+                    markOfferWorkPending();
+                    return true;
+                }
+                if (outcome < 0) return false;
             } finally {
                 lock.unlock();
             }
@@ -303,12 +266,17 @@ public class DispatchService {
             lock.lock();
             try {
                 int outcome = tryInsertOfferUnderLock(orderId, candidateId);
-                if (outcome != 0) return outcome;
+                if (outcome == 1) {
+                    markOfferWorkPending();
+                    return true;
+                }
+                if (outcome < 0) return false;
             } finally {
                 lock.unlock();
             }
         }
-        return 0;
+        markReadyWorkPending();
+        return false;
     }
 
     private List<UUID> findFreeCandidatesInOrder(UUID[] candidateArray) {
@@ -331,8 +299,6 @@ public class DispatchService {
 
     // Returns 1 = inserted, 0 = candidate full (try next), -1 = order no longer needs offer.
     private int tryInsertOfferUnderLock(UUID orderId, UUID candidateId) {
-        // Bump generation before INSERT so overlapping empty polls never hide a concurrent new offer.
-        markRiderOfferPending(candidateId);
         UUID offerId = UUID.randomUUID();
         int inserted = db.update("""
             INSERT INTO offers (id, order_id, rider_id, status, expires_at)
@@ -371,15 +337,6 @@ public class DispatchService {
     }
 
     public RiderOffersResponse getOffersForRider(UUID riderId) {
-        RiderPollState state = riderPollStates.computeIfAbsent(riderId, k -> new RiderPollState());
-        long genBefore;
-        synchronized (state) {
-            if (state.knownEmpty) {
-                return new RiderOffersResponse(List.of());
-            }
-            genBefore = state.gen;
-        }
-
         List<OfferSummary> offers = db.query("""
             SELECT f.id AS offer_id, f.order_id
             FROM offers f
@@ -401,15 +358,9 @@ public class DispatchService {
         if (!verifiedRiders.contains(riderId)) {
             Integer riderExists = db.queryForObject("SELECT count(*) FROM riders WHERE user_id = ?", Integer.class, riderId);
             if (riderExists == null || riderExists == 0) {
-                riderPollStates.remove(riderId, state);
                 throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Rider not found");
             }
             verifiedRiders.add(riderId);
-        }
-        synchronized (state) {
-            if (state.gen == genBefore) {
-                state.knownEmpty = true;
-            }
         }
         return new RiderOffersResponse(offers);
     }
@@ -582,11 +533,6 @@ public class DispatchService {
                 }
             }
         }
-    }
-
-    private static final class RiderPollState {
-        boolean knownEmpty;
-        long gen;
     }
 
     private record ExpiryRow(UUID orderId, boolean anyRemaining) {}

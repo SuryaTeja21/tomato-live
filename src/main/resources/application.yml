@@ -31,7 +31,6 @@ app:
     retry-cooldown-ms: ${DISPATCH_RETRY_COOLDOWN_MS:5000}
     worker-threads: ${DISPATCH_WORKER_THREADS:6}
     stream-maxlen: ${DISPATCH_STREAM_MAXLEN:10000}
-    primary-candidate-limit: ${DISPATCH_PRIMARY_CANDIDATE_LIMIT:25}
   tracking:
     heartbeat-ms: ${TRACKING_HEARTBEAT_MS:15000}
     emitter-timeout-ms: ${TRACKING_EMITTER_TIMEOUT_MS:600000}
