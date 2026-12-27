@@ -17,6 +17,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -48,6 +49,7 @@ public class DispatchService {
     private final double radiusKm;
     private final long retryCooldownMs;
     private final Set<UUID> verifiedRiders = ConcurrentHashMap.newKeySet();
+    private final ReentrantLock[] riderLocks = createRiderLocks();
     private final AtomicBoolean recoveryKickScheduled = new AtomicBoolean(false);
     private final ScheduledExecutorService wakeExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "dispatch-capacity-wake");
@@ -229,65 +231,104 @@ public class DispatchService {
         }
 
         UUID[] candidateArray = orderedCandidates.toArray(UUID[]::new);
-        if (insertOfferForNearestUnlockedRider(orderId, candidateArray)) {
-            markOfferWorkPending();
-            return true;
+        List<UUID> freeOrdered = findFreeCandidatesInOrder(candidateArray);
+        if (freeOrdered.isEmpty()) {
+            markReadyWorkPending();
+            return false;
         }
-        // Brief retry when few nearby candidates exist and a concurrent worker momentarily held the rider lock
-        if (orderedCandidates.size() <= 12) {
+
+        List<UUID> deferredLocked = new ArrayList<>();
+        for (UUID candidateId : freeOrdered) {
+            ReentrantLock lock = riderLock(candidateId);
+            if (!lock.tryLock()) {
+                deferredLocked.add(candidateId);
+                continue;
+            }
             try {
-                Thread.sleep(40);
-                if (insertOfferForNearestUnlockedRider(orderId, candidateArray)) {
+                int outcome = tryInsertOfferUnderLock(orderId, candidateId);
+                if (outcome == 1) {
                     markOfferWorkPending();
                     return true;
                 }
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
+                if (outcome < 0) return false;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        for (UUID candidateId : deferredLocked) {
+            ReentrantLock lock = riderLock(candidateId);
+            lock.lock();
+            try {
+                int outcome = tryInsertOfferUnderLock(orderId, candidateId);
+                if (outcome == 1) {
+                    markOfferWorkPending();
+                    return true;
+                }
+                if (outcome < 0) return false;
+            } finally {
+                lock.unlock();
             }
         }
         markReadyWorkPending();
         return false;
     }
 
-    private boolean insertOfferForNearestUnlockedRider(UUID orderId, UUID[] candidateArray) {
-        UUID offerId = UUID.randomUUID();
-        int inserted = db.update(con -> {
+    private List<UUID> findFreeCandidatesInOrder(UUID[] candidateArray) {
+        return db.query(con -> {
             PreparedStatement ps = con.prepareStatement("""
-                INSERT INTO offers (id, order_id, rider_id, status, expires_at)
-                SELECT ?, ?, chosen.user_id, 'PENDING', now() + (? * interval '1 millisecond')
-                FROM (
-                    SELECT r.user_id
-                    FROM unnest(?::uuid[]) WITH ORDINALITY AS cand(rider_id, ord)
-                    JOIN riders r ON r.user_id = cand.rider_id
-                    WHERE (r.active_orders + (
-                        SELECT count(*) FROM offers f
-                        WHERE f.rider_id = r.user_id AND f.status = 'PENDING' AND f.expires_at > now()
-                    )) < r.capacity
-                    ORDER BY cand.ord ASC
-                    LIMIT 1
-                    FOR UPDATE OF r SKIP LOCKED
-                ) chosen
-                WHERE EXISTS (
-                    SELECT 1 FROM orders o
-                    WHERE o.id = ? AND o.status = 'READY' AND o.rider_id IS NULL
-                )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM offers f2
-                      WHERE f2.order_id = ?
-                        AND (f2.status = 'ACCEPTED' OR (f2.status = 'PENDING' AND f2.expires_at > now()))
-                  )
-                ON CONFLICT DO NOTHING
+                SELECT r.user_id
+                FROM unnest(?::uuid[]) WITH ORDINALITY AS cand(rider_id, ord)
+                JOIN riders r ON r.user_id = cand.rider_id
+                LEFT JOIN offers f
+                  ON f.rider_id = r.user_id AND f.status = 'PENDING' AND f.expires_at > now()
+                GROUP BY r.user_id, r.capacity, r.active_orders, cand.ord
+                HAVING (r.active_orders + COUNT(f.id)) < r.capacity
+                ORDER BY cand.ord ASC
                 """);
             Array sqlArray = con.createArrayOf("uuid", candidateArray);
-            ps.setObject(1, offerId);
-            ps.setObject(2, orderId);
-            ps.setLong(3, offerTtlMs);
-            ps.setArray(4, sqlArray);
-            ps.setObject(5, orderId);
-            ps.setObject(6, orderId);
+            ps.setArray(1, sqlArray);
             return ps;
-        });
-        return inserted == 1;
+        }, (rs, i) -> rs.getObject("user_id", UUID.class));
+    }
+
+    // Returns 1 = inserted, 0 = candidate full (try next), -1 = order no longer needs offer.
+    private int tryInsertOfferUnderLock(UUID orderId, UUID candidateId) {
+        UUID offerId = UUID.randomUUID();
+        int inserted = db.update("""
+            INSERT INTO offers (id, order_id, rider_id, status, expires_at)
+            SELECT ?, o.id, r.user_id, 'PENDING', now() + (? * interval '1 millisecond')
+            FROM orders o
+            JOIN riders r ON r.user_id = ?
+            WHERE o.id = ?
+              AND o.status = 'READY'
+              AND o.rider_id IS NULL
+              AND (r.active_orders + (
+                  SELECT count(*) FROM offers f
+                  WHERE f.rider_id = r.user_id AND f.status = 'PENDING' AND f.expires_at > now()
+              )) < r.capacity
+            ON CONFLICT DO NOTHING
+            """, offerId, offerTtlMs, candidateId, orderId);
+        if (inserted == 1) return 1;
+
+        Integer stillNeedsOffer = db.queryForObject("""
+            SELECT count(*) FROM orders o
+            WHERE o.id = ? AND o.status = 'READY' AND o.rider_id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM offers f WHERE f.order_id = o.id AND f.status IN ('PENDING','ACCEPTED'))
+            """, Integer.class, orderId);
+        return (stillNeedsOffer == null || stillNeedsOffer == 0) ? -1 : 0;
+    }
+
+    private ReentrantLock riderLock(UUID riderId) {
+        return riderLocks[(riderId.hashCode() & Integer.MAX_VALUE) % riderLocks.length];
+    }
+
+    private static ReentrantLock[] createRiderLocks() {
+        ReentrantLock[] locks = new ReentrantLock[256];
+        for (int i = 0; i < locks.length; i++) {
+            locks[i] = new ReentrantLock();
+        }
+        return locks;
     }
 
     public RiderOffersResponse getOffersForRider(UUID riderId) {
