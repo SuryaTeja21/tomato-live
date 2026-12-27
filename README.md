@@ -1,6 +1,6 @@
 # Tomato Live
 
-Backend service for real-time food order dispatch, rider telemetry, signed payment webhooks, one-time delivery handoff PIN verification, route batching, surge-aware assignment, SSE live tracking with ETA, operational delay classification, and tool-grounded AI customer support.
+Backend service for real-time food order dispatch, rider telemetry, signed payment webhooks, SSE live tracking with ETA, operational delay classification, and tool-grounded AI customer support.
 
 - **Live Deployment**: [https://tomato-live-omfd.onrender.com](https://tomato-live-omfd.onrender.com) (`GET /` redirects to `/docs`)
 - **OpenAPI / Swagger UI**: [https://tomato-live-omfd.onrender.com/docs](https://tomato-live-omfd.onrender.com/docs)
@@ -126,11 +126,10 @@ All authenticated routes require `Authorization: Bearer <jwt>`. All errors use t
     "items": [{ "name": "Masala Dosa", "quantity": 2, "price": 122.75 }]
   }
   ```
-  - `total` is optional when non-empty `items` with unit prices are provided (computed server-side as $\sum \text{quantity} \times \text{price}$ using `BigDecimal`); omitted `delivery_lat`/`delivery_lng` fall back to the customer's registered coordinates (if provided, both must be present).
-  - Supports aliases `restaurantId`, `deliveryLat`, `deliveryLng`, `items[].title`, `items[].qty`, and `items[].unit_price` / `unitPrice`.
-  - Same `Idempotency-Key` + same normalized payload returns the existing order (`200`); different payload returns `409`.
+  (`delivery_lat`, `delivery_lng`, and `items` are optional; coordinates default to the customer's `users` row.)
+  Same `Idempotency-Key` + same normalized payload returns the existing order (`200`); different payload returns `409`.
 - **`GET /api/orders/:id`** (`CUSTOMER` owner, `RESTAURANT` owner, assigned `RIDER` or rider with active `PENDING` offer, or `ADMIN`). While `status == PICKED_UP` and the handoff PIN is active, returns `delivery_pin` and `delivery_pin_expires_at` **only** to the owning `CUSTOMER` (never returned to `RIDER`, `RESTAURANT`, or `ADMIN`, and never before pickup or after `DELIVERED`/`CANCELLED`).
-- **`POST /api/orders/:id/status`** (accepts case-insensitive `status` strings):
+- **`POST /api/orders/:id/status`**:
   ```json
   {
     "status": "ACCEPTED | READY | PICKED_UP | DELIVERED | CANCELLED",
@@ -142,18 +141,8 @@ All authenticated routes require `Authorization: Bearer <jwt>`. All errors use t
   - `ACCEPTED`: `RESTAURANT` owner only, requires `paid_at IS NOT NULL` (`PLACED → ACCEPTED`; unpaid returns `409`).
   - `READY`: `RESTAURANT` owner (`ACCEPTED → READY`); triggers post-commit publish to Redis Stream `dispatch:orders`.
   - `PICKED_UP`: assigned `RIDER` (`READY → PICKED_UP`); generates a cryptographically random 6-digit one-time delivery PIN, stores only a salted `HmacSHA256` hash + expiry + attempt counter in Postgres, holds the ephemeral plaintext strictly in memory for the owning customer while `PICKED_UP`, and never logs plaintext.
-  - `DELIVERED`: assigned `RIDER` only (`PICKED_UP → DELIVERED`, no `ADMIN` bypass); requires valid non-expired, non-exhausted `delivery_pin`. Invalid 6-digit PINs increment `delivery_pin_attempts` durably (`403`), malformed/blank PINs return `400`, and expired/exhausted PINs fail (`409`) without changing status or releasing capacity. A valid PIN transitions to `DELIVERED`, wipes stored PIN hash/salt/expiry, and releases rider capacity atomically.
+  - `DELIVERED`: assigned `RIDER` only (`PICKED_UP → DELIVERED`, no `ADMIN` bypass); requires valid non-expired, non-exhausted `delivery_pin`. Invalid 6-digit PINs increment `delivery_pin_attempts` durably (`403`), malformed format returns `400`, and expired/exhausted PINs fail (`409`) without changing status or releasing capacity. A valid PIN transitions to `DELIVERED`, wipes stored PIN hash/salt/expiry, and releases rider capacity atomically.
   - `CANCELLED`: `CUSTOMER` (`PLACED`, `ACCEPTED`), `RESTAURANT` (`PLACED`, `ACCEPTED`, `READY`), `ADMIN` (`PLACED`, `ACCEPTED`, `READY`, `PICKED_UP`); wipes active delivery PIN state, cancels active offers, and releases rider capacity atomically.
-
-**Delivery Handoff PIN Flow (`PICKED_UP → DELIVERED`)**:
-```bash
-# 1. Customer reads active PIN from GET /api/orders/:id (or live SSE GET /api/orders/:id/track) while PICKED_UP
-# 2. Assigned rider completes delivery with that 6-digit PIN:
-curl -X POST http://localhost:8080/api/orders/<order_id>/status \
-  -H "Authorization: Bearer <rider_token>" \
-  -H "Content-Type: application/json" \
-  -d '{"status":"DELIVERED","delivery_pin":"123456"}'
-```
 - **`POST /api/payments/webhook`**:
   - Header: `X-Signature: t=<unix_seconds>,v1=<hex HMAC-SHA256(WEBHOOK_SECRET, "<t>.<raw_body>")>` (5-minute tolerance, constant-time check over exact raw body bytes).
   - Body: `{"id":"evt_...","type":"payment.succeeded","data":{"order_id":"uuid","amount":245.50}}`.
@@ -212,11 +201,7 @@ Measured locally against the packaged app (`POSTGRES 16` & `REDIS 7` via Compose
 - `create_latency_p50_ms`: `19ms`, `p95`: `119ms`
 - `ready_to_delivered_p50_ms`: `585ms`, `p95`: `724ms`
 
-### Live Deployment & Full Endpoint Check
-- On Render (`https://tomato-live-omfd.onrender.com`), post-deploy verification confirmed `GET /health` (`200`), `GET /docs` (`302 → /swagger-ui/index.html`), and `GET /v3/api-docs` (`200` including `delivery_pin`).
-- All 17 local end-to-end API checks across all 16 OpenAPI paths (`/`, `/health`, `/docs`, `/v3/api-docs`, auth register/login + admin login, eval actors, idempotent order creation, raw-body HMAC webhooks, rider location pings, batched offer listing/accept, order detail & SSE tracking with `delivery_pin`, status transitions + PIN checks, customer support ask, admin ops delay classification, and `/api/auth/**` `429` rate limiting) passed against Docker Compose PostgreSQL 16 & Redis 7 (`fallback=true` on local `/api/support/ask` when `LLM_API_KEY` is unset).
-
-Measured live against Render (`0.1` vCPU free tier) + Neon PostgreSQL (`ap-southeast-1`) prior to adding the route-batching, surge-aware dispatch, and delivery PIN features (`ORDERS=300 RIDERS=100 CONCURRENCY=15 RIDER_CONCURRENCY=15 PING_INTERVAL_MS=5000 POLL_INTERVAL_MS=1200 TIMEOUT_MS=120000`):
+Measured live against Render (`0.1` vCPU free tier) + Neon PostgreSQL (`ap-southeast-1`) prior to adding the route-batching and surge bonus features (`ORDERS=300 RIDERS=100 CONCURRENCY=15 RIDER_CONCURRENCY=15 PING_INTERVAL_MS=5000 POLL_INTERVAL_MS=1200 TIMEOUT_MS=120000`):
 - `orders_created`: `300`, `orders_delivered`: `300`, `unassigned_orders`: `0`, `error_count`: `0` (`elapsed_sec`: `256.78s` including cross-WAN sequential order creation)
 - `double_assignments`: `0`, `over_capacity_violations`: `0` (`max_rider_active_observed`: `2`)
 - `ready_to_delivered_p50_ms`: `76795ms` (`76.8s`), `p95`: `82803ms` (`82.8s`), `location_pings_sent`: `1400`
@@ -232,8 +217,7 @@ Measured live against Render (`0.1` vCPU free tier) + Neon PostgreSQL (`ap-south
 - [x] **M5** Customer-only SSE live tracking (`GET /api/orders/:id/track`) with moving rider location, dynamic Haversine ETA, heartbeats, and zero held DB connections
 - [x] **M6** Signed payment webhook (`X-Signature` raw-body HMAC-SHA256, constant-time compare, 5-minute window, exact amount check, atomic deduplication)
 - [x] **M7** AI support (`POST /api/support/ask`) with `gemini-3.5-flash-lite` tool calls scoped to JWT customer, status grounding, template fallback, and admin delay classification (`/api/ops/delays`)
-- [x] **Handoff PIN** One-time 6-digit customer delivery PIN verification on `PICKED_UP → DELIVERED` (`V5` salted `HmacSHA256` hash + expiry + bounded attempts, customer-only order/SSE visibility, atomic `DELIVERED` transition and capacity release)
-- [x] **G1** Integration tests for idempotency, webhook, dispatch, cancel-during-accept, SSE, delivery handoff PIN, route batching/surge, rate limiting, and LLM tool-calling races
+- [x] **G1** Integration tests for idempotency, webhook, dispatch, cancel-during-accept, SSE, and LLM tool-calling races
 - [x] **G2** Standalone 200-order / 100-moving-rider simulator ([scripts/simulate.mjs](scripts/simulate.mjs))
 - [x] **Bonus** Route batching (up to 2 nearby `READY` orders per route) — durable `dispatch_batches` (`V4`), configurable delivery radius (`1.0 km` default), atomic batch accept/expiry/cancellation & recovery reconciliation
 - [x] **Bonus** Surge-aware assignment — local `READY` demand vs free-rider supply pressure scoring for stream/recovery prioritization and rider selection with deterministic boundary/tie behavior and zero customer pricing changes
@@ -243,4 +227,4 @@ Measured live against Render (`0.1` vCPU free tier) + Neon PostgreSQL (`ap-south
 
 ## AI Usage Log
 - **Starter skeleton**: Initial Spring Boot project, Flyway `V1` schema, `SecurityConfig`, `AuthController`, `ErrorHandler`, and `EvalController` provided in starter template.
-- **Coding Assistant (Antigravity / Gemini)**: Implemented Steps 2–5 incrementally, both dispatch bonus features, and secure delivery handoff PIN verification (order idempotency & state machine, raw-body HMAC payment webhook, Redis GEO + Stream dispatch worker + idle-skipping recovery/expiry sweeps + Hikari scale-to-zero settings + durable 2-order route batching & surge-aware dispatch prioritization/rider scoring, salted HMAC-SHA256 6-digit handoff PIN verification + atomic capacity release, SSE tracking + Haversine ETA, ops delay classifier, Gemini `gemini-3.5-flash-lite` tool loop with `thoughtSignature` preservation & grounding/fallback, per-route rate limiting, integration tests, simulator, and documentation), debugged multi-context Spring test stream sharing, Neon JDBC configuration, delayed-explanation grounding (`fallback: false`), multi-worker `READ COMMITTED` offer insertion (`6`-worker pool + striped per-rider locks + `RiderCapacityFreedEvent`), single-offer cancel lock ordering (`FOR UPDATE`), and committed wrong-PIN attempt increments via `TransactionTemplate`, and verified all `29/29` integration tests, `17/17` local end-to-end API checks, the `200`-order local simulator run, and post-deploy Render `/health` + `/docs` + `/v3/api-docs` checks.
+- **Coding Assistant (Antigravity / Gemini)**: Implemented Steps 2–5 incrementally, both dispatch bonus features, and secure delivery handoff PIN verification (order idempotency & state machine, raw-body HMAC payment webhook, Redis GEO + Stream dispatch worker + idle-skipping recovery/expiry sweeps + Hikari scale-to-zero settings + durable 2-order route batching & surge-aware dispatch prioritization/rider scoring, salted HMAC-SHA256 6-digit handoff PIN verification + atomic capacity release, SSE tracking + Haversine ETA, ops delay classifier, Gemini `gemini-3.5-flash-lite` tool loop with `thoughtSignature` preservation & grounding/fallback, per-route rate limiting, integration tests, simulator, and documentation), debugged multi-context Spring test stream sharing, Neon JDBC configuration, delayed-explanation grounding (`fallback: false`), multi-worker `READ COMMITTED` offer insertion (`6`-worker pool + striped per-rider locks + `RiderCapacityFreedEvent`), single-offer cancel lock ordering (`FOR UPDATE`), and committed wrong-PIN attempt increments via `TransactionTemplate`, and verified local integration/simulator suites plus live Render checks.
