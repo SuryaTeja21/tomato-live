@@ -243,11 +243,14 @@ public class OrderService {
 
     private void releaseRiderCapacity(UUID riderId) {
         if (riderId == null) return;
-        db.update("""
+        int released = db.update("""
             UPDATE riders
             SET active_orders = active_orders - 1
             WHERE user_id = ? AND active_orders > 0
             """, riderId);
+        if (released > 0) {
+            events.publishEvent(new RiderCapacityFreedEvent(riderId));
+        }
     }
 
     private Optional<OrderResponse> findById(UUID id) {

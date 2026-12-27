@@ -487,4 +487,77 @@ class DispatchIntegrationTest {
         assertThat(paths.has("/api/riders/{id}/offers")).isTrue();
         assertThat(paths.has("/api/riders/{id}/offers/{offerId}/accept")).isTrue();
     }
+
+    @Test
+    void parallelDispatchNeverOverOffersAndDrainsBurst() throws Exception {
+        double lat = 19.0760, lng = 72.8777;
+        Actor customer = createActor("CUSTOMER", lat, lng, 0);
+        Actor restaurant = createActor("RESTAURANT", lat, lng, 0);
+        List<Actor> riders = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            Actor r = createActor("RIDER", lat, lng, 2);
+            riders.add(r);
+            ping(r, lat, lng);
+        }
+
+        int totalOrders = 16;
+        ExecutorService orderPool = Executors.newFixedThreadPool(8);
+        List<Future<UUID>> createdFutures = new ArrayList<>();
+        for (int i = 0; i < totalOrders; i++) {
+            createdFutures.add(orderPool.submit(() -> createPaidAcceptedAndReadyOrder(customer, restaurant, 120.00)));
+        }
+        List<UUID> orderIds = new ArrayList<>();
+        for (Future<UUID> f : createdFutures) {
+            orderIds.add(f.get(15, TimeUnit.SECONDS));
+        }
+        orderPool.shutdown();
+
+        Set<UUID> delivered = ConcurrentHashMap.newKeySet();
+        ExecutorService riderPool = Executors.newFixedThreadPool(4);
+        long deadline = System.currentTimeMillis() + 15_000;
+        List<Future<?>> riderLoops = new ArrayList<>();
+        for (Actor rider : riders) {
+            riderLoops.add(riderPool.submit(() -> {
+                while (delivered.size() < totalOrders && System.currentTimeMillis() < deadline) {
+                    try {
+                        ping(rider, lat, lng);
+                        var res = get("/api/riders/" + rider.id() + "/offers", rider.token());
+                        if (res.statusCode() != 200) continue;
+                        JsonNode offers = mapper.readTree(res.body()).get("offers");
+                        // Parallel workers must never issue more pending offers than capacity=2
+                        assertThat(offers.size()).isLessThanOrEqualTo(2);
+                        for (JsonNode off : offers) {
+                            UUID offerId = UUID.fromString(off.get("offer_id").asText());
+                            UUID orderId = UUID.fromString(off.get("order_id").asText());
+                            var acc = post("/api/riders/" + rider.id() + "/offers/" + offerId + "/accept",
+                                rider.token(), "", Map.of());
+                            if (acc.statusCode() == 200) {
+                                post("/api/orders/" + orderId + "/status", rider.token(),
+                                    "{\"status\":\"PICKED_UP\"}", Map.of());
+                                var del = post("/api/orders/" + orderId + "/status", rider.token(),
+                                    "{\"status\":\"DELIVERED\"}", Map.of());
+                                if (del.statusCode() == 200) {
+                                    delivered.add(orderId);
+                                }
+                            }
+                        }
+                        Thread.sleep(50);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    } catch (Exception ignored) {}
+                }
+            }));
+        }
+        for (Future<?> f : riderLoops) {
+            f.get(20, TimeUnit.SECONDS);
+        }
+        riderPool.shutdown();
+
+        assertThat(delivered).containsExactlyInAnyOrderElementsOf(orderIds);
+        for (Actor r : riders) {
+            assertThat(db.queryForObject("SELECT active_orders FROM riders WHERE user_id = ?", Integer.class, r.id()))
+                .isZero();
+        }
+    }
 }

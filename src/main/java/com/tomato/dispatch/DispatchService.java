@@ -2,12 +2,19 @@ package com.tomato.dispatch;
 
 import com.tomato.orders.OrderReadyEvent;
 import com.tomato.orders.OrderUpdatedEvent;
+import com.tomato.orders.RiderCapacityFreedEvent;
 import com.tomato.riders.RiderDtos.*;
 import com.tomato.riders.RiderLocationService;
 import com.tomato.riders.RiderLocationService.NearbyRider;
+import jakarta.annotation.PreDestroy;
 import java.sql.ResultSet;
 import java.time.OffsetDateTime;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -20,9 +27,11 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 @Service
@@ -35,9 +44,17 @@ public class DispatchService {
     private final StringRedisTemplate redis;
     private final RiderLocationService locations;
     private final ApplicationEventPublisher events;
+    private final TransactionTemplate tx;
     private final long offerTtlMs;
     private final double radiusKm;
     private final long retryCooldownMs;
+    private final Set<UUID> verifiedRiders = ConcurrentHashMap.newKeySet();
+    private final AtomicBoolean recoveryKickScheduled = new AtomicBoolean(false);
+    private final ScheduledExecutorService wakeExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "dispatch-capacity-wake");
+        t.setDaemon(true);
+        return t;
+    });
 
     private final Object offerLock = new Object();
     private boolean offerWorkPending = true;
@@ -52,6 +69,7 @@ public class DispatchService {
             StringRedisTemplate redis,
             RiderLocationService locations,
             ApplicationEventPublisher events,
+            PlatformTransactionManager txManager,
             @Value("${app.dispatch.offer-ttl-ms:30000}") long offerTtlMs,
             @Value("${app.dispatch.radius-km:15.0}") double radiusKm,
             @Value("${app.dispatch.retry-cooldown-ms:5000}") long retryCooldownMs) {
@@ -59,9 +77,15 @@ public class DispatchService {
         this.redis = redis;
         this.locations = locations;
         this.events = events;
+        this.tx = new TransactionTemplate(txManager);
         this.offerTtlMs = offerTtlMs;
         this.radiusKm = radiusKm;
         this.retryCooldownMs = retryCooldownMs;
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        wakeExecutor.shutdownNow();
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -116,9 +140,33 @@ public class DispatchService {
         );
     }
 
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    public void onRiderCapacityFreed(RiderCapacityFreedEvent event) {
+        if (!isReadyWorkPending()) return;
+        if (recoveryKickScheduled.compareAndSet(false, true)) {
+            wakeExecutor.schedule(() -> {
+                recoveryKickScheduled.set(false);
+                try {
+                    requeueMissedReadyOrders(0);
+                } catch (Exception e) {
+                    log.debug("Capacity-freed recovery pass failed", e);
+                }
+            }, 50, TimeUnit.MILLISECONDS);
+        }
+    }
+
     public boolean tryAssignNextOffer(UUID orderId) {
         var orderRows = db.query("""
-            SELECT o.status, o.rider_id, u.lat, u.lng
+            SELECT o.status, o.rider_id, u.lat, u.lng,
+                   EXISTS (
+                       SELECT 1 FROM offers f
+                       WHERE f.order_id = o.id
+                         AND (f.status = 'ACCEPTED' OR (f.status = 'PENDING' AND f.expires_at > now()))
+                   ) AS has_active_offer,
+                   EXISTS (
+                       SELECT 1 FROM offers f2
+                       WHERE f2.order_id = o.id AND f2.status = 'EXPIRED'
+                   ) AS has_expired_offer
             FROM orders o
             JOIN users u ON u.id = o.restaurant_id
             WHERE o.id = ?
@@ -126,19 +174,15 @@ public class DispatchService {
             rs.getString("status"),
             rs.getObject("rider_id", UUID.class),
             rs.getObject("lat", Double.class),
-            rs.getObject("lng", Double.class)
+            rs.getObject("lng", Double.class),
+            rs.getBoolean("has_active_offer"),
+            rs.getBoolean("has_expired_offer")
         ), orderId);
 
         if (orderRows.isEmpty()) return false;
         OrderDispatchInfo order = orderRows.get(0);
-        if (!"READY".equals(order.status()) || order.riderId() != null) return false;
+        if (!"READY".equals(order.status()) || order.riderId() != null || order.hasActiveOffer()) return false;
         if (order.restLat() == null || order.restLng() == null) return false;
-
-        Integer activeOffers = db.queryForObject("""
-            SELECT count(*) FROM offers
-            WHERE order_id = ? AND (status = 'ACCEPTED' OR (status = 'PENDING' AND expires_at > now()))
-            """, Integer.class, orderId);
-        if (activeOffers != null && activeOffers > 0) return false;
 
         List<NearbyRider> nearby = locations.findNearestOnlineRiders(order.restLat(), order.restLng(), radiusKm, 100);
         if (nearby.isEmpty()) {
@@ -152,19 +196,23 @@ public class DispatchService {
             return false;
         }
 
-        Map<UUID, Long> expiredAtByRider = new HashMap<>();
-        db.query("""
-            SELECT rider_id, MAX(expires_at) AS last_expired
-            FROM offers
-            WHERE order_id = ? AND status = 'EXPIRED'
-            GROUP BY rider_id
-            """, (ResultSet rs) -> {
-            UUID rId = rs.getObject("rider_id", UUID.class);
-            OffsetDateTime odt = rs.getObject("last_expired", OffsetDateTime.class);
-            if (rId != null && odt != null) {
-                expiredAtByRider.put(rId, odt.toInstant().toEpochMilli());
-            }
-        }, orderId);
+        Map<UUID, Long> expiredAtByRider = Collections.emptyMap();
+        if (order.hasExpiredOffer()) {
+            expiredAtByRider = new HashMap<>();
+            final Map<UUID, Long> expMap = expiredAtByRider;
+            db.query("""
+                SELECT rider_id, MAX(expires_at) AS last_expired
+                FROM offers
+                WHERE order_id = ? AND status = 'EXPIRED'
+                GROUP BY rider_id
+                """, (ResultSet rs) -> {
+                UUID rId = rs.getObject("rider_id", UUID.class);
+                OffsetDateTime odt = rs.getObject("last_expired", OffsetDateTime.class);
+                if (rId != null && odt != null) {
+                    expMap.put(rId, odt.toInstant().toEpochMilli());
+                }
+            }, orderId);
+        }
 
         long nowMs = System.currentTimeMillis();
         List<UUID> freshCandidates = new ArrayList<>();
@@ -187,6 +235,38 @@ public class DispatchService {
         }
 
         for (UUID candidateId : orderedCandidates) {
+            OfferAttemptResult attempt = tryInsertOfferTx(orderId, candidateId);
+            if (attempt == OfferAttemptResult.INSERTED) {
+                markOfferWorkPending();
+                return true;
+            }
+            if (attempt == OfferAttemptResult.ORDER_UNAVAILABLE) {
+                return false;
+            }
+        }
+        markReadyWorkPending();
+        return false;
+    }
+
+    private OfferAttemptResult tryInsertOfferTx(UUID orderId, UUID candidateId) {
+        return tx.execute(status -> {
+            // Strict lock order across all transactions: orders -> offers -> riders
+            var lockedOrders = db.queryForList("""
+                SELECT id FROM orders
+                WHERE id = ? AND status = 'READY' AND rider_id IS NULL
+                FOR UPDATE SKIP LOCKED
+                """, UUID.class, orderId);
+            if (lockedOrders.isEmpty()) {
+                return OfferAttemptResult.ORDER_UNAVAILABLE;
+            }
+
+            var lockedRiders = db.queryForList(
+                "SELECT user_id FROM riders WHERE user_id = ? FOR UPDATE",
+                UUID.class, candidateId);
+            if (lockedRiders.isEmpty()) {
+                return OfferAttemptResult.CANDIDATE_UNAVAILABLE;
+            }
+
             UUID offerId = UUID.randomUUID();
             int inserted = db.update("""
                 INSERT INTO offers (id, order_id, rider_id, status, expires_at)
@@ -203,27 +283,21 @@ public class DispatchService {
                 ON CONFLICT DO NOTHING
                 """, offerId, offerTtlMs, candidateId, orderId);
             if (inserted == 1) {
-                markOfferWorkPending();
-                return true;
+                return OfferAttemptResult.INSERTED;
             }
+
             Integer stillNeedsOffer = db.queryForObject("""
                 SELECT count(*) FROM orders o
                 WHERE o.id = ? AND o.status = 'READY' AND o.rider_id IS NULL
                   AND NOT EXISTS (SELECT 1 FROM offers f WHERE f.order_id = o.id AND f.status IN ('PENDING','ACCEPTED'))
                 """, Integer.class, orderId);
-            if (stillNeedsOffer == null || stillNeedsOffer == 0) {
-                return false;
-            }
-        }
-        markReadyWorkPending();
-        return false;
+            return (stillNeedsOffer == null || stillNeedsOffer == 0)
+                ? OfferAttemptResult.ORDER_UNAVAILABLE
+                : OfferAttemptResult.CANDIDATE_UNAVAILABLE;
+        });
     }
 
     public RiderOffersResponse getOffersForRider(UUID riderId) {
-        Integer riderExists = db.queryForObject("SELECT count(*) FROM riders WHERE user_id = ?", Integer.class, riderId);
-        if (riderExists == null || riderExists == 0) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Rider not found");
-        }
         List<OfferSummary> offers = db.query("""
             SELECT f.id AS offer_id, f.order_id
             FROM offers f
@@ -238,6 +312,17 @@ public class DispatchService {
             rs.getObject("offer_id", UUID.class),
             rs.getObject("order_id", UUID.class)
         ), riderId);
+        if (!offers.isEmpty()) {
+            verifiedRiders.add(riderId);
+            return new RiderOffersResponse(offers);
+        }
+        if (!verifiedRiders.contains(riderId)) {
+            Integer riderExists = db.queryForObject("SELECT count(*) FROM riders WHERE user_id = ?", Integer.class, riderId);
+            if (riderExists == null || riderExists == 0) {
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Rider not found");
+            }
+            verifiedRiders.add(riderId);
+        }
         return new RiderOffersResponse(offers);
     }
 
@@ -359,6 +444,10 @@ public class DispatchService {
             log.warn("Offline rider prune sweep failed", e);
         }
 
+        requeueMissedReadyOrders(2);
+    }
+
+    private void requeueMissedReadyOrders(int minAgeSec) {
         long genBefore;
         synchronized (readyLock) {
             if (!readyWorkPending) return;
@@ -370,7 +459,7 @@ public class DispatchService {
             FROM orders o
             WHERE o.status = 'READY'
               AND o.rider_id IS NULL
-              AND o.ready_at <= now() - interval '2 seconds'
+              AND o.ready_at <= now() - (? * interval '1 second')
               AND NOT EXISTS (
                   SELECT 1 FROM offers f
                   WHERE f.order_id = o.id AND f.status IN ('PENDING', 'ACCEPTED')
@@ -382,8 +471,8 @@ public class DispatchService {
                     AND f2.expires_at > now() - (? * interval '1 millisecond')
               )
             ORDER BY o.ready_at ASC
-            LIMIT 100
-            """, (rs, i) -> rs.getObject("id", UUID.class), retryCooldownMs);
+            LIMIT 300
+            """, (rs, i) -> rs.getObject("id", UUID.class), minAgeSec, retryCooldownMs);
 
         for (UUID orderId : missedOrderIds) {
             try {
@@ -424,7 +513,11 @@ public class DispatchService {
         return new HashSet<>(free);
     }
 
+    private enum OfferAttemptResult { INSERTED, ORDER_UNAVAILABLE, CANDIDATE_UNAVAILABLE }
     private record ExpiryRow(UUID orderId, boolean anyRemaining) {}
-    private record OrderDispatchInfo(String status, UUID riderId, Double restLat, Double restLng) {}
+    private record OrderDispatchInfo(
+        String status, UUID riderId, Double restLat, Double restLng,
+        boolean hasActiveOffer, boolean hasExpiredOffer
+    ) {}
     private record OfferRow(UUID id, UUID orderId, UUID riderId, String status, java.time.Instant expiresAt) {}
 }

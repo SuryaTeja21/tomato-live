@@ -38,7 +38,7 @@ flowchart LR
 | `com.tomato.orders` | Idempotent order creation, role/ownership authorization, conditional `UPDATE` state machine (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` + `CANCELLED`) |
 | `com.tomato.payments` | Raw-body HMAC-SHA256 webhook signature & timestamp tolerance verification, atomic `webhook_events` + `paid_at` update |
 | `com.tomato.riders` | Pipelined Redis GEO + last-seen ping ingestion (`60s` offline threshold), rider offer listing, offer acceptance |
-| `com.tomato.dispatch` | Redis Stream (`dispatch:orders`) consumer group worker, nearest online free rider matching, `30s` offer expiry sweep, missed-order recovery sweep |
+| `com.tomato.dispatch` | Redis Stream (`dispatch:orders`) single-reader + 8-worker pool, nearest online free rider matching (`orders → riders` row locks), `30s` offer expiry & capacity-freed/missed-order recovery |
 | `com.tomato.tracking` | `SseEmitter` streaming (`GET /api/orders/:id/track`) with zero long-lived DB connections, Haversine ETA calculation, periodic heartbeats |
 | `com.tomato.ops` | Timestamp and offer-history delay classifier (`GET /api/ops/delays`, `GET /api/ops/orders/:id/delay`) |
 | `com.tomato.support` | Customer-scoped tool functions (`list_my_orders`, `get_order_status`, `get_order_delay_analysis`), Gemini/OpenAI tool loop preserving `thoughtSignature`, grounding check, template fallback |
@@ -120,7 +120,7 @@ erDiagram
 
 3. **Zero Double Assignment, Deadlock Prevention & Late Accepts**:
    - `AFTER_COMMIT` publishing (`@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)`) guarantees the dispatch worker never observes an uncommitted `READY` transaction.
-   - `DispatchService.tryAssignNextOffer` skips riders whose `(active_orders + pending_offers) >= capacity` to avoid starving nearby idle riders during bursts, and inserts offers using `ON CONFLICT DO NOTHING`.
+   - `DispatchStreamWorker` uses a single blocking `XREADGROUP` reader feeding a bounded `8`-thread worker pool (`DISPATCH_WORKER_THREADS`). Each assignment locks `orders` (`FOR UPDATE SKIP LOCKED`) → `riders` (`FOR UPDATE`) before counting pending offers and inserting into `offers` (`ON CONFLICT DO NOTHING`), preventing over-offering under concurrency while matching the global lock order. When deliveries or cancellations commit (`RiderCapacityFreedEvent`), waiting `READY` orders re-enqueue via a debounced wake-up pass without waiting for the `3s` scheduled sweep.
    - `acceptOffer` executes 3 conditional `UPDATE`s in one transaction, acquiring row locks in the strict total order **`orders` → `offers` → `riders`**:
      1. `UPDATE orders SET rider_id = ? WHERE id = ? AND status = 'READY' AND rider_id IS NULL`
      2. `UPDATE offers SET status = 'ACCEPTED' WHERE id = ? AND order_id = ? AND rider_id = ? AND status = 'PENDING' AND expires_at > now()`
