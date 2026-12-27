@@ -185,6 +185,8 @@ Measured live against Render (`0.1` vCPU free tier) + Neon PostgreSQL (`ap-south
 - `ready_to_offer_p50_ms`: `18176ms` (`18.2s`), `p95`: `28788ms` (`28.8s`) (`100` riders × capacity `2` = `200` concurrent slots serving `300` orders)
 - `ready_to_delivered_p50_ms`: `21887ms` (`21.9s`), `p95`: `32111ms` (`32.1s`), `location_pings_sent`: `1152`
 
+Load times vary on free hosting: a later run of the same code delivered 108/300 within 120s and all 300 in 223s, with 0 double assignments, over-capacity violations or errors.
+
 ---
 
 ## Honest Feature Status
