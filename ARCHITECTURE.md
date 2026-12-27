@@ -103,6 +103,7 @@ erDiagram
 ```
 
 ### Database-Level Invariants
+- **`V1`–`V5` Migrations**: Active runtime logic uses the `V1`–`V3` schema below; `V4__route_batching.sql` and `V5__delivery_handoff_pin.sql` are retained on disk solely so Flyway checksum validation continues to match live databases that previously applied them (their columns/tables are nullable or defaulted and unused at runtime).
 - **`UNIQUE (customer_id, idempotency_key)` on `orders`**: Prevents duplicate orders even under concurrent client retries.
 - **`CHECK (active_orders >= 0 AND active_orders <= capacity)` on `riders`**: Makes over-capacity mathematically impossible at the database layer.
 - **`CREATE UNIQUE INDEX one_active_offer_per_order ON offers(order_id) WHERE status IN ('PENDING','ACCEPTED')`**: Guarantees at most one active or accepted offer per order regardless of worker concurrency.

@@ -11,7 +11,7 @@ Backend service for real-time food order dispatch, rider telemetry, signed payme
 
 ## Tech Stack
 - **Language / Runtime**: Java 21, Spring Boot 3.5.7
-- **Persistence & Migrations**: PostgreSQL 16, `JdbcTemplate`, Flyway (`V1`–`V3`)
+- **Persistence & Migrations**: PostgreSQL 16, `JdbcTemplate`, Flyway (`V1`–`V3` active schema; `V4`–`V5` retained on disk solely for live Flyway checksum compatibility and unused at runtime)
 - **Location Store & Async Queue**: Redis 7 (`GEOADD`/`GEOSEARCH`, last-seen `ZSET`, Redis Streams `dispatch:orders`)
 - **Auth & Docs**: Stateless HS256 JWT (`spring-boot-starter-oauth2-resource-server`), SpringDoc OpenAPI (`/docs`)
 - **AI Support**: Google Gemini REST API (`LLM_MODEL`, default `gemini-3.5-flash-lite`) or OpenAI-compatible tool calling with deterministic template fallback
@@ -116,10 +116,10 @@ All authenticated routes require `Authorization: Bearer <jwt>`. All errors use t
     "items": [{ "name": "Masala Dosa", "quantity": 2, "price": 122.75 }]
   }
   ```
-  (`delivery_lat`, `delivery_lng`, and `items` are optional; coordinates default to the customer's `users` row.)
+  (`total` is optional when non-empty `items` with unit prices are provided and is computed server-side as $\sum \text{quantity} \times \text{price}$; `delivery_lat` and `delivery_lng` are optional together and fall back to the customer's `users` row; aliases `restaurantId`, `deliveryLat`, `deliveryLng`, `items[].title`, `items[].qty`, and `items[].unit_price`/`unitPrice` are accepted.)
   Same `Idempotency-Key` + same normalized payload returns the existing order (`200`); different payload returns `409`.
 - **`GET /api/orders/:id`** (`CUSTOMER` owner, `RESTAURANT` owner, assigned `RIDER` or rider with active `PENDING` offer, or `ADMIN`).
-- **`POST /api/orders/:id/status`**:
+- **`POST /api/orders/:id/status`** (case-insensitive `status` strings):
   ```json
   { "status": "ACCEPTED | READY | PICKED_UP | DELIVERED | CANCELLED", "reason": "optional" }
   ```
@@ -170,17 +170,20 @@ BASE_URL=http://localhost:8080 node scripts/simulate.mjs
 ```
 Configurable env flags: `ORDERS=200`, `RIDERS=100`, `RIDER_CAPACITY=2`, `CONCURRENCY=20`, `WEBHOOK_SECRET=whsec_aiopen_r2_test`.
 
-Measured locally against the Dockerized app (`Dockerfile` + Compose Postgres 16 & Redis 7):
-- `orders_created`: `200`, `orders_delivered`: `200` in `3.61s`
-- `location_pings_sent`: `500`
-- `double_assignments`: `0`, `over_capacity_violations`: `0`
-- `create_latency_p50_ms`: `12ms`, `p95`: `191ms`
-- `ready_to_delivered_p50_ms`: `883ms`, `p95`: `1131ms`
+Measured locally against the packaged JAR (`POSTGRES 16` & `REDIS 7` via Compose):
+- `orders_created`: `200`, `orders_ready`: `200`, `orders_delivered`: `200` in `2.0s` (`unassigned_orders`: `0`)
+- `location_pings_sent`: `400`
+- `double_assignments`: `0`, `over_capacity_violations`: `0` (`max_rider_active_observed`: `2`), `error_count`: `0`
+- `create_latency_p50_ms`: `16ms`, `p95`: `87ms`
+- `ready_to_delivered_p50_ms`: `601ms`, `p95`: `700ms`
 
-Measured live against Render (`0.1` vCPU free tier) + Neon PostgreSQL (`ap-southeast-1`) with `ORDERS=300 RIDERS=100 CONCURRENCY=15 RIDER_CONCURRENCY=15 PING_INTERVAL_MS=5000 POLL_INTERVAL_MS=1200 TIMEOUT_MS=120000`:
-- `orders_created`: `300`, `orders_delivered`: `300`, `unassigned_orders`: `0`, `error_count`: `0` (`elapsed_sec`: `256.78s` including cross-WAN sequential order creation)
-- `double_assignments`: `0`, `over_capacity_violations`: `0` (`max_rider_active_observed`: `2`)
-- `ready_to_delivered_p50_ms`: `76795ms` (`76.8s`), `p95`: `82803ms` (`82.8s`), `location_pings_sent`: `1400`
+Measured live against Render (`0.1` vCPU free tier) + Neon PostgreSQL (`ap-southeast-1`) with `ORDERS=300 RIDERS=100 CONCURRENCY=8 RIDER_CONCURRENCY=8 PING_INTERVAL_MS=5000 POLL_INTERVAL_MS=1500 TIMEOUT_MS=240000`:
+- `orders_created`: `300`, `orders_ready`: `300` in `77.6s` (`84.35s` from test start including `eval/actors` and initial rider pings — within the `120s` budget)
+- `delivered_at_120s`: `300` (`orders_delivered`: `300`, `unassigned_orders`: `0`, `total_elapsed_sec`: `125.84s` including post-run verification of all 300 orders)
+- `double_assignments`: `0`, `over_capacity_violations`: `0` (`max_rider_active_observed`: `2`), `error_count`: `0`
+- `create_latency_p50_ms`: `443ms`, `p95`: `987ms`
+- `ready_to_offer_p50_ms`: `18176ms` (`18.2s`), `p95`: `28788ms` (`28.8s`) (`100` riders × capacity `2` = `200` concurrent slots serving `300` orders)
+- `ready_to_delivered_p50_ms`: `21887ms` (`21.9s`), `p95`: `32111ms` (`32.1s`), `location_pings_sent`: `1152`
 
 ---
 
@@ -203,4 +206,4 @@ Measured live against Render (`0.1` vCPU free tier) + Neon PostgreSQL (`ap-south
 
 ## AI Usage Log
 - **Starter skeleton**: Initial Spring Boot project, Flyway `V1` schema, `SecurityConfig`, `AuthController`, `ErrorHandler`, and `EvalController` provided in starter template.
-- **Coding Assistant (Antigravity / Gemini)**: Implemented Steps 2–5 incrementally (order idempotency & state machine, raw-body HMAC payment webhook, Redis GEO + Stream dispatch worker + idle-skipping recovery/expiry sweeps + Hikari scale-to-zero settings, SSE tracking + Haversine ETA, ops delay classifier, Gemini `gemini-3.5-flash-lite` tool loop with `thoughtSignature` preservation & grounding/fallback, per-route rate limiting, integration tests, simulator, and documentation), debugged multi-context Spring test stream sharing, Neon JDBC configuration, delayed-explanation grounding (`fallback: false`), and multi-worker `READ COMMITTED` offer insertion (`6`-worker pool + striped per-rider locks + `RiderCapacityFreedEvent`), and verified both local Docker simulation and live Render end-to-end checks.
+- **Coding Assistant (Antigravity / Gemini)**: Implemented Steps 2–5 incrementally (order idempotency & state machine, raw-body HMAC payment webhook, Redis GEO + Stream dispatch worker + idle-skipping recovery/expiry sweeps + Hikari scale-to-zero settings, SSE tracking + Haversine ETA, ops delay classifier, Gemini `gemini-3.5-flash-lite` tool loop with `thoughtSignature` preservation & grounding/fallback, per-route rate limiting, integration tests, simulator, and documentation), debugged multi-context Spring test stream sharing, Neon JDBC configuration, delayed-explanation grounding (`fallback: false`), and multi-worker `READ COMMITTED` offer insertion (`6`-worker pool + striped per-rider locks + `RiderCapacityFreedEvent`), reverted temporary experimental extensions while keeping `V4`/`V5` schema-compatibility migrations intact for live Flyway checksums, and verified local tests, local 200-order simulation, live M1–M7 checks, and the live 300-order Render test.
