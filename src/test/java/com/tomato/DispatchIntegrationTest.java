@@ -500,6 +500,8 @@ class DispatchIntegrationTest {
             ping(r, lat, lng);
         }
 
+        long streamBefore = Optional.ofNullable(
+            redis.opsForStream().size(com.tomato.dispatch.DispatchService.STREAM_KEY)).orElse(0L);
         int totalOrders = 16;
         ExecutorService orderPool = Executors.newFixedThreadPool(8);
         List<Future<UUID>> createdFutures = new ArrayList<>();
@@ -559,5 +561,13 @@ class DispatchIntegrationTest {
             assertThat(db.queryForObject("SELECT active_orders FROM riders WHERE user_id = ?", Integer.class, r.id()))
                 .isZero();
         }
+        // Processed stream entries are XACK + XDEL'd so stream size does not grow
+        long streamDeadline = System.currentTimeMillis() + 3000;
+        Long streamSize = redis.opsForStream().size(com.tomato.dispatch.DispatchService.STREAM_KEY);
+        while (streamSize != null && streamSize > streamBefore && System.currentTimeMillis() < streamDeadline) {
+            Thread.sleep(50);
+            streamSize = redis.opsForStream().size(com.tomato.dispatch.DispatchService.STREAM_KEY);
+        }
+        assertThat(streamSize).isLessThanOrEqualTo(streamBefore);
     }
 }

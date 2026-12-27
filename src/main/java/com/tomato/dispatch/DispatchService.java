@@ -24,6 +24,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
+import org.springframework.data.redis.connection.RedisStreamCommands.XAddOptions;
 import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
@@ -48,6 +49,7 @@ public class DispatchService {
     private final long offerTtlMs;
     private final double radiusKm;
     private final long retryCooldownMs;
+    private final long streamMaxLen;
     private final Set<UUID> verifiedRiders = ConcurrentHashMap.newKeySet();
     private final ReentrantLock[] riderLocks = createRiderLocks();
     private final AtomicBoolean recoveryKickScheduled = new AtomicBoolean(false);
@@ -72,7 +74,8 @@ public class DispatchService {
             ApplicationEventPublisher events,
             @Value("${app.dispatch.offer-ttl-ms:30000}") long offerTtlMs,
             @Value("${app.dispatch.radius-km:15.0}") double radiusKm,
-            @Value("${app.dispatch.retry-cooldown-ms:5000}") long retryCooldownMs) {
+            @Value("${app.dispatch.retry-cooldown-ms:5000}") long retryCooldownMs,
+            @Value("${app.dispatch.stream-maxlen:10000}") long streamMaxLen) {
         this.db = db;
         this.redis = redis;
         this.locations = locations;
@@ -80,6 +83,7 @@ public class DispatchService {
         this.offerTtlMs = offerTtlMs;
         this.radiusKm = radiusKm;
         this.retryCooldownMs = retryCooldownMs;
+        this.streamMaxLen = Math.max(100, streamMaxLen);
     }
 
     @PreDestroy
@@ -135,7 +139,8 @@ public class DispatchService {
         redis.opsForStream().add(
             StreamRecords.newRecord()
                 .in(STREAM_KEY)
-                .ofMap(Map.of("order_id", orderId.toString()))
+                .ofMap(Map.of("order_id", orderId.toString())),
+            XAddOptions.maxlen(streamMaxLen).approximateTrimming(true)
         );
     }
 

@@ -131,8 +131,9 @@ public class DispatchStreamWorker implements SmartLifecycle {
                                 try {
                                     redis.opsForStream().acknowledge(
                                         DispatchService.STREAM_KEY, DispatchService.GROUP_NAME, record.getId());
+                                    redis.opsForStream().delete(DispatchService.STREAM_KEY, record.getId());
                                 } catch (Exception ackErr) {
-                                    log.debug("Failed to ACK stream record {}", record.getId(), ackErr);
+                                    log.debug("Failed to ACK/DEL stream record {}", record.getId(), ackErr);
                                 } finally {
                                     inflight.release();
                                 }
