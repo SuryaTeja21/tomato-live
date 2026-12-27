@@ -1,9 +1,11 @@
 package com.tomato.common;
 
+import java.util.stream.Collectors;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.*;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.server.ResponseStatusException;
@@ -11,6 +13,21 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExcep
 
 @RestControllerAdvice
 public class ErrorHandler extends ResponseEntityExceptionHandler {
+
+    @Override
+    protected ResponseEntity<Object> handleMethodArgumentNotValid(MethodArgumentNotValidException ex,
+            HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        String fields = ex.getBindingResult().getFieldErrors().stream()
+            .map(e -> e.getField() + ": " + (e.getDefaultMessage() == null ? "invalid" : e.getDefaultMessage()))
+            .collect(Collectors.joining("; "));
+        String global = ex.getBindingResult().getGlobalErrors().stream()
+            .map(e -> e.getObjectName() + ": " + (e.getDefaultMessage() == null ? "invalid" : e.getDefaultMessage()))
+            .collect(Collectors.joining("; "));
+        String msg = !fields.isBlank() ? fields : (!global.isBlank() ? global : "Validation failed");
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body(ApiError.of("BAD_REQUEST", msg));
+    }
 
     // Every built-in Spring MVC error (bad JSON, validation, 404, 405) passes through here.
     @Override

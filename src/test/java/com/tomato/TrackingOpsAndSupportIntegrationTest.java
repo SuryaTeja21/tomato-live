@@ -558,6 +558,17 @@ class TrackingOpsAndSupportIntegrationTest {
         JsonNode paths = mapper.readTree(docs.body()).get("paths");
         assertThat(paths.has("/api/orders/{id}/track")).isTrue();
         assertThat(paths.has("/api/support/ask")).isTrue();
+
+        // 8. Validation errors name rejected fields and /api/support/ask accepts question aliases
+        var invalidAsk = post("/api/support/ask", customer1.token(), "{\"question\":\"   \"}", Map.of());
+        assertThat(invalidAsk.statusCode()).isEqualTo(400);
+        assertThat(mapper.readTree(invalidAsk.body()).get("error").get("message").asText()).contains("question");
+
+        MOCK_LLM_HANDLER.set(req -> new MockResponse(500, "{}"));
+        var aliasAsk = post("/api/support/ask", customer1.token(),
+            "{\"message\":\"Where is my order?\",\"orderId\":\"" + c1Order + "\"}", Map.of());
+        assertThat(aliasAsk.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(aliasAsk.body()).get("order_id").asText()).isEqualTo(c1Order.toString());
         assertThat(paths.has("/api/ops/delays")).isTrue();
         assertThat(paths.has("/api/ops/orders/{id}/delay")).isTrue();
     }
