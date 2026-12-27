@@ -178,9 +178,9 @@ Measured locally against the Dockerized app (`Dockerfile` + Compose Postgres 16 
 - `ready_to_delivered_p50_ms`: `883ms`, `p95`: `1131ms`
 
 Measured live against Render (`0.1` vCPU free tier) + Neon PostgreSQL (`ap-southeast-1`) with `ORDERS=300 RIDERS=100 CONCURRENCY=15 RIDER_CONCURRENCY=15 PING_INTERVAL_MS=5000 POLL_INTERVAL_MS=1200 TIMEOUT_MS=120000`:
-- `orders_created`: `300`, `orders_delivered`: `300`, `unassigned_orders`: `0`, `error_count`: `0` (`elapsed_sec`: `206.33s` including cross-WAN sequential order creation)
+- `orders_created`: `300`, `orders_delivered`: `300`, `unassigned_orders`: `0`, `error_count`: `0` (`elapsed_sec`: `256.78s` including cross-WAN sequential order creation)
 - `double_assignments`: `0`, `over_capacity_violations`: `0` (`max_rider_active_observed`: `2`)
-- `ready_to_delivered_p50_ms`: `59292ms` (`59.3s`), `p95`: `66434ms` (`66.4s`), `location_pings_sent`: `1300`
+- `ready_to_delivered_p50_ms`: `76795ms` (`76.8s`), `p95`: `82803ms` (`82.8s`), `location_pings_sent`: `1400`
 
 ---
 
@@ -203,4 +203,4 @@ Measured live against Render (`0.1` vCPU free tier) + Neon PostgreSQL (`ap-south
 
 ## AI Usage Log
 - **Starter skeleton**: Initial Spring Boot project, Flyway `V1` schema, `SecurityConfig`, `AuthController`, `ErrorHandler`, and `EvalController` provided in starter template.
-- **Coding Assistant (Antigravity / Gemini)**: Implemented Steps 2–5 incrementally (order idempotency & state machine, raw-body HMAC payment webhook, Redis GEO + Stream dispatch worker + idle-skipping recovery/expiry sweeps + Hikari scale-to-zero settings, SSE tracking + Haversine ETA, ops delay classifier, Gemini `gemini-3.5-flash-lite` tool loop with `thoughtSignature` preservation & grounding/fallback, integration tests, simulator, and documentation), debugged multi-context Spring test stream sharing and Neon JDBC connection URL configuration, and verified both local Docker simulation and live Render end-to-end checks.
+- **Coding Assistant (Antigravity / Gemini)**: Implemented Steps 2–5 incrementally (order idempotency & state machine, raw-body HMAC payment webhook, Redis GEO + Stream dispatch worker + idle-skipping recovery/expiry sweeps + Hikari scale-to-zero settings, SSE tracking + Haversine ETA, ops delay classifier, Gemini `gemini-3.5-flash-lite` tool loop with `thoughtSignature` preservation & grounding/fallback, per-route rate limiting, integration tests, simulator, and documentation), debugged multi-context Spring test stream sharing, Neon JDBC configuration, delayed-explanation grounding (`fallback: false`), and multi-worker `READ COMMITTED` offer insertion (`6`-worker pool + striped per-rider locks + `RiderCapacityFreedEvent`), and verified both local Docker simulation and live Render end-to-end checks.
