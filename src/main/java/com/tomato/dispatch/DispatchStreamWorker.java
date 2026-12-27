@@ -35,7 +35,7 @@ public class DispatchStreamWorker implements SmartLifecycle {
     public DispatchStreamWorker(
             StringRedisTemplate redis,
             DispatchService dispatchService,
-            @Value("${app.dispatch.worker-threads:8}") int workerThreads) {
+            @Value("${app.dispatch.worker-threads:6}") int workerThreads) {
         this.redis = redis;
         this.dispatchService = dispatchService;
         this.workerThreads = Math.max(1, workerThreads);
