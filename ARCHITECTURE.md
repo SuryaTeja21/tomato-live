@@ -38,7 +38,7 @@ flowchart LR
 | `com.tomato.orders` | Idempotent order creation, role/ownership authorization, conditional `UPDATE` state machine (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` + `CANCELLED`) |
 | `com.tomato.payments` | Raw-body HMAC-SHA256 webhook signature & timestamp tolerance verification, atomic `webhook_events` + `paid_at` update |
 | `com.tomato.riders` | Pipelined Redis GEO + last-seen ping ingestion (`60s` offline threshold), rider offer listing, offer acceptance |
-| `com.tomato.dispatch` | Redis Stream (`dispatch:orders`) single-reader + 6-worker pool, ordered spare-capacity lookup + striped per-rider insert locks (`ON CONFLICT DO NOTHING`), `30s` offer expiry & capacity-freed/missed-order recovery |
+| `com.tomato.dispatch` | Redis Stream (`dispatch:orders`) single-reader + 6-worker surge-tiered pool, durable 2-order route batching (`dispatch_batches` + `SurgeCalculator`), ordered spare-capacity lookup + striped per-rider insert locks (`ON CONFLICT DO NOTHING`), `30s` offer/batch expiry & capacity-freed/missed-order recovery |
 | `com.tomato.tracking` | `SseEmitter` streaming (`GET /api/orders/:id/track`) with zero long-lived DB connections, Haversine ETA calculation, periodic heartbeats |
 | `com.tomato.ops` | Timestamp and offer-history delay classifier (`GET /api/ops/delays`, `GET /api/ops/orders/:id/delay`) |
 | `com.tomato.support` | Customer-scoped tool functions (`list_my_orders`, `get_order_status`, `get_order_delay_analysis`), Gemini/OpenAI tool loop preserving `thoughtSignature`, grounding check, template fallback |
@@ -53,6 +53,8 @@ erDiagram
     users ||--o{ orders : "rider_id"
     orders ||--o{ offers : "order_id"
     users ||--o{ offers : "rider_id"
+    users ||--o{ dispatch_batches : "rider_id"
+    dispatch_batches ||--o{ offers : "batch_id"
 
     users {
         uuid id PK
@@ -88,12 +90,20 @@ erDiagram
         timestamptz cancelled_at
         text cancel_reason
     }
+    dispatch_batches {
+        uuid id PK
+        uuid rider_id FK
+        text status "PENDING|ACCEPTED|EXPIRED|CANCELLED"
+        timestamptz created_at
+    }
     offers {
         uuid id PK
         uuid order_id FK
         uuid rider_id FK
+        uuid batch_id FK
         text status "PENDING|ACCEPTED|EXPIRED|CANCELLED"
         timestamptz expires_at
+        timestamptz accept_called_at
         timestamptz created_at
     }
     webhook_events {
@@ -103,7 +113,7 @@ erDiagram
 ```
 
 ### Database-Level Invariants
-- **`V1`–`V5` Migrations**: Active runtime logic uses the `V1`–`V3` schema below; `V4__route_batching.sql` and `V5__delivery_handoff_pin.sql` are retained on disk solely so Flyway checksum validation continues to match live databases that previously applied them (their columns/tables are nullable or defaulted and unused at runtime).
+- **`V1`–`V5` Migrations**: Active runtime logic uses the `V1`–`V4` schema (`dispatch_batches`, `offers.batch_id`, `offers.accept_called_at`); `V5__delivery_handoff_pin.sql` is retained on disk solely so Flyway checksum validation continues to match live databases that previously applied it (its nullable/defaulted columns are unused at runtime).
 - **`UNIQUE (customer_id, idempotency_key)` on `orders`**: Prevents duplicate orders even under concurrent client retries.
 - **`CHECK (active_orders >= 0 AND active_orders <= capacity)` on `riders`**: Makes over-capacity mathematically impossible at the database layer.
 - **`CREATE UNIQUE INDEX one_active_offer_per_order ON offers(order_id) WHERE status IN ('PENDING','ACCEPTED')`**: Guarantees at most one active or accepted offer per order regardless of worker concurrency.
@@ -119,14 +129,13 @@ erDiagram
    - `PaymentWebhookService` checks `|now - t| <= 300s` and compares `HMAC-SHA256(secret, "<t>.<rawBody>")` via `MessageDigest.isEqual` (constant-time).
    - Inside a single `@Transactional` block, it runs `INSERT INTO webhook_events (id) VALUES (?) ON CONFLICT DO NOTHING` (`409` on duplicate), checks `amount.compareTo(order.total) == 0` (`400` rollback), and sets `paid_at = now()` only where `paid_at IS NULL AND status <> 'CANCELLED'` (`409` rollback).
 
-3. **Zero Double Assignment, Deadlock Prevention & Late Accepts**:
+3. **Zero Double Assignment, Atomic Route Batching, Deadlock Prevention & Late Accepts**:
    - `AFTER_COMMIT` publishing (`@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)`) guarantees the dispatch worker never observes an uncommitted `READY` transaction.
-   - `DispatchStreamWorker` uses a single blocking `XREADGROUP` reader feeding a bounded `6`-thread worker pool (`DISPATCH_WORKER_THREADS`). Each worker finds spare-capacity candidates in distance order (`unnest(...) WITH ORDINALITY`) and acquires a striped per-rider in-memory lock (`tryLock` non-blocking first, then fallback) around the conditional `INSERT INTO offers` (`ON CONFLICT DO NOTHING`), guaranteeing fresh `READ COMMITTED` offer counts so riders never receive more pending offers than capacity while eliminating DB row-lock convoys. When deliveries or cancellations commit (`RiderCapacityFreedEvent`), waiting `READY` orders re-enqueue via a debounced wake-up pass without waiting for the `3s` scheduled sweep.
-   - `acceptOffer` executes 3 conditional `UPDATE`s in one transaction, acquiring row locks in the strict total order **`orders` → `offers` → `riders`**:
-     1. `UPDATE orders SET rider_id = ? WHERE id = ? AND status = 'READY' AND rider_id IS NULL`
-     2. `UPDATE offers SET status = 'ACCEPTED' WHERE id = ? AND order_id = ? AND rider_id = ? AND status = 'PENDING' AND expires_at > now()`
-     3. `UPDATE riders SET active_orders = active_orders + 1 WHERE user_id = ? AND active_orders < capacity`
-   - `cancelOrder` and `deliverOrder` follow the exact same **`orders` → `offers` → `riders`** lock order (`UPDATE ... RETURNING rider_id`), eliminating deadlocks during `cancel-during-accept` races and releasing capacity across delivery and every cancellation path (`CUSTOMER`, `RESTAURANT`, `ADMIN`).
+   - `DispatchStreamWorker` uses a single blocking `XREADGROUP` reader feeding a bounded `6`-thread worker pool (`DISPATCH_WORKER_THREADS`). When multiple stream records arrive together and `DISPATCH_SURGE_ENABLED=true`, they are grouped by surge-pressure tier (from `SurgeCalculator`) so higher-demand zones dispatch before lower-demand tiers while equal-pressure orders execute concurrently. When `DISPATCH_BATCH_ENABLED=true`, each worker first attempts 2-order route batching across nearby eligible `READY` unassigned peers (`<= 1.0 km` delivery separation) for riders with `>= 2` free slots (`createBatchOffers` inside a transaction locking `orders` in `id ASC` order `FOR UPDATE`), falling back immediately to single-order `tryInsertOfferUnderLock` (also locking `orders` `FOR UPDATE` so concurrent `cancelOrder` cannot leave a phantom `PENDING` offer) under striped per-rider locks.
+   - `acceptOffer` executes conditional `UPDATE`s in one transaction, preserving the strict total lock order **`orders (order_id ASC)` → `offers (id ASC)` → `dispatch_batches` → `riders`**:
+     1. Single offers lock and update 1 `orders`, 1 `offers`, and increment `active_orders` by `1`.
+     2. Batched offers lock and update BOTH `orders` (`order_id ASC`), BOTH `offers` (`id ASC`, stamping `accept_called_at` on the invoked offer so any duplicate `accept` rejects with `409` while allowing one-time `200` confirmation of the second offer from pre-fetched `GET /offers` loops), transition `dispatch_batches` to `ACCEPTED`, and increment `active_orders` by `2` only when `active_orders + 2 <= capacity`. If either order is unavailable or either offer is expired/cancelled, the entire transaction rolls back (`409`).
+   - `cancelOrder` follows the same **`orders` → `offers (id ASC)` → `dispatch_batches` → `riders`** lock order (`UPDATE ... RETURNING rider_id`). Cancelling either order of a `PENDING` batch atomically cancels both offers and the batch, and publishes an `AFTER_COMMIT` `OrderReadyEvent` for the surviving peer so it re-dispatches immediately without waiting `30s`. `expirePendingOffers` marks whole `PENDING` batches `EXPIRED` if either offer expires or the batch becomes incomplete, re-queuing surviving `READY` orders cleanly.
    - Late accepts fail immediately in step 2 (`expires_at > now()`), even before the `1s` expiry sweep transitions the row to `EXPIRED`.
 
 4. **Missed-Order Recovery & Idle Scale-to-Zero**:
@@ -140,6 +149,8 @@ erDiagram
 |---|---|---|---|
 | **Location Store** | Redis `GEOADD riders:geo` + `ZADD riders:last_seen` in one pipeline, plus an in-memory set of verified rider IDs | Zero PostgreSQL writes per 5s ping and $O(\log N)$ radius queries; single Redis instance & single GEO key become the ceiling at extreme city/global scale | Shard `riders:geo:<region>` and `riders:last_seen:<region>` by city or geohash prefix on a Redis Cluster |
 | **Dispatch Queue** | Redis Streams (`XREADGROUP` + `XACK`/`XDEL`, `MAXLEN ~ 10000`) paired with PostgreSQL recovery sweep | Much simpler ops footprint than Kafka while preserving durable at-least-once recovery via PostgreSQL | Run multiple consumer instances in `dispatch-workers` group (`XAUTOCLAIM` for crashed consumers) or partition streams by zone |
+| **Route Batching** | Greedy nearest-destination pairing of up to `2` eligible `READY` orders (`<= 1.0 km` separation) persisted in `dispatch_batches` behind `DISPATCH_BATCH_ENABLED`, with immediate single-order fallback | Zero artificial batching wait delay and simple 2-order atomic transactions, vs slightly lower batch rate than holding orders in a sliding time window | Add a configurable short batching dwell window in low-density suburbs or extend `dispatch_batches` from pairs to multi-stop VRP routing |
+| **Surge-Aware Assignment** | Bounded local pressure multiplier (`1.0`–`3.0`) behind `DISPATCH_SURGE_ENABLED` over `READY` demand vs free online supply within `3.0 km` (`0.5` denominator floor when zero local supply) + rider competing-hotspot detour penalty (`> 0.5 km` guard) | Zero pricing/payment mutations, deterministic edge & tie behavior, and prevents draining hotspots unnecessarily; per-dispatch in-memory scoring trades global optimality for low latency | Maintain pre-aggregated H3/geohash cell supply/demand counters in Redis at city scale so multi-zone pressure lookups stay $O(1)$ |
 | **Live Tracking (SSE)** | In-memory `ConcurrentHashMap` registries (`byOrder`, `byRider`), holding zero Hikari DB connections during open streams | Sub-millisecond location/ETA fanout with no DB polling, assuming single app instance | Broadcast `OrderUpdatedEvent` and `RiderMovedEvent` over Redis Pub/Sub so location pings on replica A push to SSE streams on replica B |
 | **AI Support** | Direct REST loop against `gemini-3.5-flash-lite` (or OpenAI) preserving `thoughtSignature`, customer-ID bound outside the LLM, with deterministic template fallback | Minimal dependency footprint, strict multi-tenant isolation, and guaranteed uptime if the LLM provider fails or times out | Add streaming token responses or richer tool coverage (menu/items, refund status) behind the same grounding check |
 | **Rate Limiting** | In-memory sliding-window `HandlerInterceptor` on `/api/auth/**` (30/min per IP via `CF-Connecting-IP` / `X-Forwarded-For`) and `/api/support/ask` (20/min per user) | Zero Redis round-trips and zero dependency overhead, scoped per application instance (limits do not share across multiple replicas) | Move sliding-window counters to Redis (`INCR` + `EXPIRE` or Lua script) when scaling to multiple replicas |

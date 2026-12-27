@@ -11,7 +11,7 @@ Backend service for real-time food order dispatch, rider telemetry, signed payme
 
 ## Tech Stack
 - **Language / Runtime**: Java 21, Spring Boot 3.5.7
-- **Persistence & Migrations**: PostgreSQL 16, `JdbcTemplate`, Flyway (`V1`–`V3` active schema; `V4`–`V5` retained on disk solely for live Flyway checksum compatibility and unused at runtime)
+- **Persistence & Migrations**: PostgreSQL 16, `JdbcTemplate`, Flyway (`V1`–`V4` active schema; `V5` retained on disk solely for live Flyway checksum compatibility and unused at runtime)
 - **Location Store & Async Queue**: Redis 7 (`GEOADD`/`GEOSEARCH`, last-seen `ZSET`, Redis Streams `dispatch:orders`)
 - **Auth & Docs**: Stateless HS256 JWT (`spring-boot-starter-oauth2-resource-server`), SpringDoc OpenAPI (`/docs`)
 - **AI Support**: Google Gemini REST API (`LLM_MODEL`, default `gemini-3.5-flash-lite`) or OpenAI-compatible tool calling with deterministic template fallback
@@ -53,6 +53,15 @@ Required / supported environment variables:
 | `ADMIN_PASSWORD` | empty | Optional startup admin password (<= 72 chars) |
 | `LLM_API_KEY` | empty | Gemini (or OpenAI `sk-...`) API key; falls back to `GEMINI_API_KEY`, or deterministic templates if unset |
 | `LLM_MODEL` | `gemini-3.5-flash-lite` | Gemini model ID |
+| `DISPATCH_BATCH_ENABLED` | `true` | Enables 2-order route batching |
+| `DISPATCH_BATCH_MAX_DELIVERY_KM` | `1.0` | Max Haversine distance (km) between batched order destinations |
+| `DISPATCH_SURGE_ENABLED` | `true` | Enables surge-aware order prioritization and rider selection |
+| `DISPATCH_SURGE_RADIUS_KM` | `3.0` | Radius (km) for local READY demand vs free-rider supply ratio |
+| `DISPATCH_SURGE_THRESHOLD_RATIO` | `1.0` | Demand/supply ratio above which surge pressure rises |
+| `DISPATCH_SURGE_SLOPE` | `0.5` | Linear surge pressure slope above threshold ratio |
+| `DISPATCH_SURGE_MAX_MULTIPLIER` | `3.0` | Cap on surge pressure multiplier (`1.0`–`3.0`) |
+| `DISPATCH_SURGE_AGE_BOOST_PER_SEC` | `0.005` | Wait-time boost per second since `ready_at` |
+| `DISPATCH_SURGE_RIDER_PENALTY_KM` | `1.5` | Rider detour penalty (km per unit pressure > `1.0`) near competing hotspots |
 
 ### 3. Run Locally with Maven
 ```bash
@@ -134,8 +143,16 @@ All authenticated routes require `Authorization: Bearer <jwt>`. All errors use t
 
 ### Rider Locations & Dispatch
 - **`POST /api/riders/:id/location`** (`RIDER` owner): `{"lat": 12.9716, "lng": 77.5946}`. Updates Redis `GEO` (`riders:geo`) + last-seen `ZSET` (`riders:last_seen`); silent > `60s` goes offline.
-- **`GET /api/riders/:id/offers`** (`RIDER` owner or `ADMIN`): returns `{"offers":[{"offer_id","order_id"}]}`.
-- **`POST /api/riders/:id/offers/:offerId/accept`** (`RIDER` owner): empty body or `{}`. Atomically updates `orders`, `offers`, and `riders.active_orders` in strict `orders → offers → riders` lock order; rejects expired offers (`> 30s`) with `409`.
+- **`GET /api/riders/:id/offers`** (`RIDER` owner or `ADMIN`): returns `{"offers":[{"offer_id","order_id"}]}` (broken/half-expired batches are withheld and cleaned up before surfacing).
+- **`POST /api/riders/:id/offers/:offerId/accept`** (`RIDER` owner): empty body or `{}`. Atomically updates `orders`, `offers`, `dispatch_batches`, and `riders.active_orders` in strict `orders → offers → dispatch_batches → riders` lock order; rejects expired offers (`> 30s`) with `409`.
+- **Route Batching** (`DISPATCH_BATCH_ENABLED=true`, `DISPATCH_BATCH_MAX_DELIVERY_KM=1.0`):
+  - Pairs up to 2 eligible `READY`, unassigned orders with no active offer whose delivery locations are within `1.0 km`, offering both via one durable `dispatch_batches` row to an online rider with `>= 2` free slots (`active_orders + pending_offers + 2 <= capacity`).
+  - If no eligible peer or 2-slot rider is free, falls back immediately to single-order dispatch without delaying orders. When an order later becomes `READY`, waiting eligible nearby `READY` orders are reconsidered automatically.
+  - Accepting either offer in a `PENDING` batch atomically assigns both orders and reserves 2 capacity slots (`200`); calling `/accept` on the second offer from a pre-fetched `GET /offers` list also returns `200` once without double-charging capacity, while any duplicate accept returns `409`. If either offer expires or either order cancels pre-accept, the entire `PENDING` batch closes atomically and any surviving `READY` order is re-dispatched immediately.
+- **Surge-Aware Assignment** (`DISPATCH_SURGE_ENABLED=true`; dispatch priority & rider selection only; customer totals, prices, and payment webhooks are unchanged):
+  - Around any point, local demand $D$ counts `READY` unassigned orders within `DISPATCH_SURGE_RADIUS_KM` (`3.0 km`) and local supply $S$ counts free online riders (`active_orders + pending_offers < capacity`) within `3.0 km`. Effective supply $\max(0.5, S)$ handles zero-supply zones without division by zero, keeping higher waiting demand $D$ ranked above single waiting orders. Pressure $P \in [1.0, 3.0]$ is $1.0$ if $D = 0$ or $D / \max(0.5, S) \le 1.0$, else $\min(3.0, 1.0 + (D / \max(0.5, S) - 1.0) \cdot 0.5)$.
+  - **Order prioritization**: Stream micro-batches and recovery sweeps score orders by `P + waitSeconds * 0.005`, dispatching strictly higher pressure tiers first with deterministic `(ready_at ASC, order_id ASC)` tie-breaking.
+  - **Rider scoring**: Each candidate rider's effective cost is `distKm + 1.5 * max(0.0, competingPressure - 1.0)` over competing unassigned orders outside the restaurant's `0.5 km` cluster, breaking equal scores deterministically by physical `distKm ASC`, then `rider_id ASC`.
 
 ### Rate Limiting (Per-Instance In-Memory)
 - **`/api/auth/**`**: `30` requests/minute per client IP (`CF-Connecting-IP` → first entry of `X-Forwarded-For` → `remoteAddr`).
@@ -162,7 +179,7 @@ Requires Docker Postgres and Redis running (`docker compose up -d`):
 ```bash
 mvn test
 ```
-Runs 18 integration tests across [OrderAndPaymentIntegrationTest.java](src/test/java/com/tomato/OrderAndPaymentIntegrationTest.java), [DispatchIntegrationTest.java](src/test/java/com/tomato/DispatchIntegrationTest.java), [DispatchIdleAndScaleToZeroTest.java](src/test/java/com/tomato/DispatchIdleAndScaleToZeroTest.java), [TrackingOpsAndSupportIntegrationTest.java](src/test/java/com/tomato/TrackingOpsAndSupportIntegrationTest.java), and [RateLimitIntegrationTest.java](src/test/java/com/tomato/RateLimitIntegrationTest.java) covering parallel idempotency races, item-computed totals and field aliases, conditional state transitions, webhook tampering/replay, 60s offline detection, 30s offer expiry + late accept + recovery sweep, parallel burst dispatch (`XACK`/`XDEL` trimmed stream) without over-offering, idle-skipping sweeps + startup recovery + concurrent flag races, parallel accept & `cancel-during-accept` races, SSE connection-pool safety, ops delay classification, Gemini multi-turn tool calling (`thoughtSignature` + delay grounding + anti-hallucination + fallback + prompt aliases), and per-route rate limiting.
+Runs 25 integration tests across [OrderAndPaymentIntegrationTest.java](src/test/java/com/tomato/OrderAndPaymentIntegrationTest.java), [RouteBatchingAndSurgeIntegrationTest.java](src/test/java/com/tomato/RouteBatchingAndSurgeIntegrationTest.java), [DispatchIntegrationTest.java](src/test/java/com/tomato/DispatchIntegrationTest.java), [DispatchIdleAndScaleToZeroTest.java](src/test/java/com/tomato/DispatchIdleAndScaleToZeroTest.java), [TrackingOpsAndSupportIntegrationTest.java](src/test/java/com/tomato/TrackingOpsAndSupportIntegrationTest.java), and [RateLimitIntegrationTest.java](src/test/java/com/tomato/RateLimitIntegrationTest.java) covering parallel idempotency races, item-computed totals and field aliases, conditional state transitions, webhook tampering/replay, 60s offline detection, 30s offer expiry + late accept + recovery sweep, parallel burst dispatch (`XACK`/`XDEL` trimmed stream) without over-offering, 2-order route batching + atomic batch accept/expiry/cancel/reconsideration + surge-aware order prioritization & rider selection + feature flag toggles, idle-skipping sweeps + startup recovery + concurrent flag races, parallel accept & `cancel-during-accept` races, SSE connection-pool safety, ops delay classification, Gemini multi-turn tool calling (`thoughtSignature` + delay grounding + anti-hallucination + fallback + prompt aliases), and per-route rate limiting.
 
 ### Run the 200-Order / 100-Moving-Rider Simulator
 ```bash
@@ -170,20 +187,12 @@ BASE_URL=http://localhost:8080 node scripts/simulate.mjs
 ```
 Configurable env flags: `ORDERS=200`, `RIDERS=100`, `RIDER_CAPACITY=2`, `CONCURRENCY=20`, `WEBHOOK_SECRET=whsec_aiopen_r2_test`.
 
-Measured locally against the packaged JAR (`POSTGRES 16` & `REDIS 7` via Compose):
-- `orders_created`: `200`, `orders_ready`: `200`, `orders_delivered`: `200` in `2.0s` (`unassigned_orders`: `0`)
-- `location_pings_sent`: `400`
+Measured locally against the packaged JAR (`POSTGRES 16` & `REDIS 7` via Compose, with route batching & surge enabled) at `ORDERS=300 RIDERS=100`:
+- `orders_created`: `300`, `orders_ready`: `300`, `orders_delivered`: `300` in `3.59s` (`unassigned_orders`: `0`)
+- `location_pings_sent`: `600`
 - `double_assignments`: `0`, `over_capacity_violations`: `0` (`max_rider_active_observed`: `2`), `error_count`: `0`
-- `create_latency_p50_ms`: `16ms`, `p95`: `87ms`
-- `ready_to_delivered_p50_ms`: `601ms`, `p95`: `700ms`
-
-Measured live against Render (`0.1` vCPU free tier) + Neon PostgreSQL (`ap-southeast-1`) with `ORDERS=300 RIDERS=100 CONCURRENCY=8 RIDER_CONCURRENCY=8 PING_INTERVAL_MS=5000 POLL_INTERVAL_MS=1500 TIMEOUT_MS=240000`:
-- `orders_created`: `300`, `orders_ready`: `300` in `77.6s` (`84.35s` from test start including `eval/actors` and initial rider pings — within the `120s` budget)
-- `delivered_at_120s`: `300` (`orders_delivered`: `300`, `unassigned_orders`: `0`, `total_elapsed_sec`: `125.84s` including post-run verification of all 300 orders)
-- `double_assignments`: `0`, `over_capacity_violations`: `0` (`max_rider_active_observed`: `2`), `error_count`: `0`
-- `create_latency_p50_ms`: `443ms`, `p95`: `987ms`
-- `ready_to_offer_p50_ms`: `18176ms` (`18.2s`), `p95`: `28788ms` (`28.8s`) (`100` riders × capacity `2` = `200` concurrent slots serving `300` orders)
-- `ready_to_delivered_p50_ms`: `21887ms` (`21.9s`), `p95`: `32111ms` (`32.1s`), `location_pings_sent`: `1152`
+- `create_latency_p50_ms`: `18ms`, `p95`: `88ms`
+- `ready_to_delivered_p50_ms`: `774ms`, `p95`: `1084ms`
 
 ---
 
@@ -198,12 +207,12 @@ Measured live against Render (`0.1` vCPU free tier) + Neon PostgreSQL (`ap-south
 - [x] **M7** AI support (`POST /api/support/ask`) with `gemini-3.5-flash-lite` tool calls scoped to JWT customer, status grounding, template fallback, and admin delay classification (`/api/ops/delays`)
 - [x] **G1** Integration tests for idempotency, webhook, dispatch, cancel-during-accept, SSE, and LLM tool-calling races
 - [x] **G2** Standalone 200-order / 100-moving-rider simulator ([scripts/simulate.mjs](scripts/simulate.mjs))
-- [ ] **Bonus** Route batching (2 orders per route) — not implemented
-- [ ] **Bonus** Surge-aware assignment — not implemented
+- [x] **Bonus** Route batching (up to 2 nearby `READY` orders per route) — durable `dispatch_batches` (`V4`), configurable delivery radius (`1.0 km` default) behind `DISPATCH_BATCH_ENABLED`, atomic batch accept (`200` on both offers), expiry/cancellation & recovery reconciliation
+- [x] **Bonus** Surge-aware assignment — local `READY` demand vs free-rider supply pressure scoring behind `DISPATCH_SURGE_ENABLED` for stream/recovery prioritization and rider selection with deterministic boundary/tie behavior and zero customer pricing changes
 - [x] **Bonus** Per-route rate limiting — per-instance in-memory sliding window on `/api/auth/**` (30/min per IP) and `/api/support/ask` (20/min per user)
 
 ---
 
 ## AI Usage Log
 - **Starter skeleton**: Initial Spring Boot project, Flyway `V1` schema, `SecurityConfig`, `AuthController`, `ErrorHandler`, and `EvalController` provided in starter template.
-- **Coding Assistant (Antigravity / Gemini)**: Implemented Steps 2–5 incrementally (order idempotency & state machine, raw-body HMAC payment webhook, Redis GEO + Stream dispatch worker + idle-skipping recovery/expiry sweeps + Hikari scale-to-zero settings, SSE tracking + Haversine ETA, ops delay classifier, Gemini `gemini-3.5-flash-lite` tool loop with `thoughtSignature` preservation & grounding/fallback, per-route rate limiting, integration tests, simulator, and documentation), debugged multi-context Spring test stream sharing, Neon JDBC configuration, delayed-explanation grounding (`fallback: false`), and multi-worker `READ COMMITTED` offer insertion (`6`-worker pool + striped per-rider locks + `RiderCapacityFreedEvent`), reverted temporary experimental extensions while keeping `V4`/`V5` schema-compatibility migrations intact for live Flyway checksums, and verified local tests, local 200-order simulation, live M1–M7 checks, and the live 300-order Render test.
+- **Coding Assistant (Antigravity / Gemini)**: Implemented Steps 2–5 incrementally plus route batching (`DISPATCH_BATCH_ENABLED`) and surge-aware dispatch (`DISPATCH_SURGE_ENABLED`) (order idempotency & state machine, raw-body HMAC payment webhook, Redis GEO + Stream dispatch worker + idle-skipping recovery/expiry sweeps + Hikari scale-to-zero settings + durable 2-order route batching & surge-aware prioritization/rider scoring, SSE tracking + Haversine ETA, ops delay classifier, Gemini `gemini-3.5-flash-lite` tool loop with `thoughtSignature` preservation & grounding/fallback, per-route rate limiting, integration tests, simulator, and documentation), debugged multi-context Spring test stream sharing, Neon JDBC configuration, delayed-explanation grounding (`fallback: false`), multi-worker `READ COMMITTED` offer insertion (`6`-worker pool + striped per-rider locks + `RiderCapacityFreedEvent`), and single-offer cancel lock ordering (`FOR UPDATE`), and verified all `25/25` integration tests and local 300-order simulation.

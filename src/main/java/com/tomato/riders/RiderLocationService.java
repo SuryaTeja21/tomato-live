@@ -51,7 +51,7 @@ public class RiderLocationService {
 
         long nowMs = System.currentTimeMillis();
         String member = riderId.toString();
-        redis.executePipelined(new SessionCallback<>() {
+        List<Object> pipeRes = redis.executePipelined(new SessionCallback<>() {
             @Override
             public Object execute(RedisOperations ops) {
                 ops.opsForGeo().add(GEO_KEY, new Point(lng, lat), member);
@@ -60,6 +60,9 @@ public class RiderLocationService {
             }
         });
         events.publishEvent(new RiderMovedEvent(riderId, lat, lng));
+        if (pipeRes != null && pipeRes.size() > 1 && Boolean.TRUE.equals(pipeRes.get(1))) {
+            events.publishEvent(new RiderOnlineEvent(riderId));
+        }
         return Instant.ofEpochMilli(nowMs);
     }
 

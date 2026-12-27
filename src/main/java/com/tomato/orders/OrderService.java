@@ -243,12 +243,45 @@ public class OrderService {
         };
         if (rows.isEmpty()) return 0;
 
-        // Lock order matches acceptOffer: orders -> offers -> riders
-        db.update("""
-            UPDATE offers
-            SET status = 'CANCELLED'
-            WHERE order_id = ? AND status IN ('PENDING', 'ACCEPTED')
-            """, orderId);
+        // Lock order matches acceptOffer: orders -> offers -> dispatch_batches -> riders
+        List<UUID> touchedOrderIds = db.query("""
+            WITH base AS (
+                SELECT batch_id FROM offers
+                WHERE order_id = ? AND status IN ('PENDING', 'ACCEPTED')
+            ),
+            locked_offers AS (
+                SELECT id FROM offers
+                WHERE (order_id = ? AND status IN ('PENDING', 'ACCEPTED'))
+                   OR (batch_id IN (SELECT batch_id FROM base WHERE batch_id IS NOT NULL)
+                       AND status = 'PENDING'
+                       AND EXISTS (
+                           SELECT 1 FROM dispatch_batches b
+                           WHERE b.id = offers.batch_id AND b.status = 'PENDING'
+                       ))
+                ORDER BY id ASC
+                FOR UPDATE
+            ),
+            upd_offers AS (
+                UPDATE offers f
+                SET status = 'CANCELLED'
+                FROM locked_offers l
+                WHERE f.id = l.id AND f.status IN ('PENDING', 'ACCEPTED')
+                RETURNING f.order_id, f.batch_id
+            ),
+            upd_batch AS (
+                UPDATE dispatch_batches b
+                SET status = 'CANCELLED'
+                WHERE b.id IN (SELECT DISTINCT batch_id FROM upd_offers WHERE batch_id IS NOT NULL)
+                  AND b.status = 'PENDING'
+            )
+            SELECT order_id FROM upd_offers
+            """, (rs, i) -> rs.getObject("order_id", UUID.class), orderId, orderId);
+
+        for (UUID peerOrderId : touchedOrderIds) {
+            if (peerOrderId != null && !peerOrderId.equals(orderId)) {
+                events.publishEvent(new OrderReadyEvent(peerOrderId));
+            }
+        }
         releaseRiderCapacity(rows.get(0).riderId());
         return 1;
     }
@@ -269,7 +302,10 @@ public class OrderService {
         var rows = db.query("""
             SELECT id, customer_id, restaurant_id, rider_id, status, total, paid_at,
                    delivery_lat, delivery_lng, items_json, created_at, accepted_at,
-                   ready_at, picked_up_at, delivered_at, cancelled_at, cancel_reason, request_hash
+                   ready_at, picked_up_at, delivered_at, cancelled_at, cancel_reason, request_hash,
+                   (SELECT f.batch_id FROM offers f
+                    WHERE f.order_id = orders.id AND f.status IN ('PENDING', 'ACCEPTED')
+                    LIMIT 1) AS batch_id
             FROM orders WHERE id = ?
             """, (rs, i) -> mapRow(rs), id);
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0).response());
@@ -279,7 +315,8 @@ public class OrderService {
         var rows = db.query("""
             SELECT id, customer_id, restaurant_id, rider_id, status, total, paid_at,
                    delivery_lat, delivery_lng, items_json, created_at, accepted_at,
-                   ready_at, picked_up_at, delivered_at, cancelled_at, cancel_reason, request_hash
+                   ready_at, picked_up_at, delivered_at, cancelled_at, cancel_reason, request_hash,
+                   NULL::uuid AS batch_id
             FROM orders WHERE customer_id = ? AND idempotency_key = ?
             """, (rs, i) -> mapRow(rs), customerId, idempotencyKey);
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
@@ -312,7 +349,8 @@ public class OrderService {
             pickedUpAt == null ? null : pickedUpAt.toInstant(),
             deliveredAt == null ? null : deliveredAt.toInstant(),
             cancelledAt == null ? null : cancelledAt.toInstant(),
-            rs.getString("cancel_reason")
+            rs.getString("cancel_reason"),
+            rs.getObject("batch_id", UUID.class)
         );
         return new OrderRow(resp, rs.getString("request_hash"));
     }
