@@ -31,15 +31,6 @@ app:
     retry-cooldown-ms: ${DISPATCH_RETRY_COOLDOWN_MS:5000}
     worker-threads: ${DISPATCH_WORKER_THREADS:6}
     stream-maxlen: ${DISPATCH_STREAM_MAXLEN:10000}
-    batch-enabled: ${DISPATCH_BATCH_ENABLED:true}
-    batch-max-delivery-km: ${DISPATCH_BATCH_MAX_DELIVERY_KM:1.0}
-    surge-enabled: ${DISPATCH_SURGE_ENABLED:true}
-    surge-radius-km: ${DISPATCH_SURGE_RADIUS_KM:3.0}
-    surge-threshold-ratio: ${DISPATCH_SURGE_THRESHOLD_RATIO:1.0}
-    surge-slope: ${DISPATCH_SURGE_SLOPE:0.5}
-    surge-max-multiplier: ${DISPATCH_SURGE_MAX_MULTIPLIER:3.0}
-    surge-age-boost-per-sec: ${DISPATCH_SURGE_AGE_BOOST_PER_SEC:0.005}
-    surge-rider-penalty-km: ${DISPATCH_SURGE_RIDER_PENALTY_KM:1.5}
   tracking:
     heartbeat-ms: ${TRACKING_HEARTBEAT_MS:15000}
     emitter-timeout-ms: ${TRACKING_EMITTER_TIMEOUT_MS:600000}

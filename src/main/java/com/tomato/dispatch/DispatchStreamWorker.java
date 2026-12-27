@@ -1,10 +1,13 @@
 package com.tomato.dispatch;
 
-import com.tomato.dispatch.SurgeCalculator.PrioritizedOrder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.*;
-import java.util.concurrent.*;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.slf4j.Logger;
@@ -113,12 +116,34 @@ public class DispatchStreamWorker implements SmartLifecycle {
                 );
                 if (records == null || records.isEmpty()) continue;
 
-                if (records.size() == 1) {
-                    submitRecord(records.get(0));
-                    continue;
+                for (MapRecord<String, Object, Object> record : records) {
+                    inflight.acquire();
+                    try {
+                        workerExecutor.submit(() -> {
+                            try {
+                                Object rawId = record.getValue().get("order_id");
+                                if (rawId != null) {
+                                    dispatchService.tryAssignNextOffer(UUID.fromString(rawId.toString()));
+                                }
+                            } catch (Exception e) {
+                                log.warn("Error dispatching stream record {}", record.getId(), e);
+                            } finally {
+                                try {
+                                    redis.opsForStream().acknowledge(
+                                        DispatchService.STREAM_KEY, DispatchService.GROUP_NAME, record.getId());
+                                    redis.opsForStream().delete(DispatchService.STREAM_KEY, record.getId());
+                                } catch (Exception ackErr) {
+                                    log.debug("Failed to ACK/DEL stream record {}", record.getId(), ackErr);
+                                } finally {
+                                    inflight.release();
+                                }
+                            }
+                        });
+                    } catch (RuntimeException submitErr) {
+                        inflight.release();
+                        throw submitErr;
+                    }
                 }
-
-                dispatchPrioritizedBatch(records);
             } catch (Exception e) {
                 if (!running.get() || Thread.currentThread().isInterrupted()) break;
                 String msg = e.getMessage();
@@ -134,110 +159,6 @@ public class DispatchStreamWorker implements SmartLifecycle {
                     }
                 }
             }
-        }
-    }
-
-    private void dispatchPrioritizedBatch(List<MapRecord<String, Object, Object>> records) throws InterruptedException {
-        Map<UUID, List<MapRecord<String, Object, Object>>> byOrder = new LinkedHashMap<>();
-        List<MapRecord<String, Object, Object>> orphanRecords = new ArrayList<>();
-
-        for (MapRecord<String, Object, Object> rec : records) {
-            UUID oid = parseOrderId(rec);
-            if (oid == null) {
-                orphanRecords.add(rec);
-            } else {
-                byOrder.computeIfAbsent(oid, k -> new ArrayList<>()).add(rec);
-            }
-        }
-
-        for (MapRecord<String, Object, Object> orphan : orphanRecords) {
-            submitRecord(orphan);
-        }
-
-        if (byOrder.size() <= 1) {
-            for (List<MapRecord<String, Object, Object>> group : byOrder.values()) {
-                for (MapRecord<String, Object, Object> rec : group) {
-                    submitRecord(rec);
-                }
-            }
-            return;
-        }
-
-        List<PrioritizedOrder> ranked = dispatchService.prioritizeReadyOrders(byOrder.keySet());
-        List<List<MapRecord<String, Object, Object>>> tiers = new ArrayList<>();
-        Long currentPressureBucket = null;
-        List<MapRecord<String, Object, Object>> currentTier = null;
-
-        for (PrioritizedOrder po : ranked) {
-            long pressureBucket = po.quantizedPressure() / 1000L; // 0.001x pressure granularity
-            if (currentTier == null || !Objects.equals(currentPressureBucket, pressureBucket)) {
-                currentTier = new ArrayList<>();
-                tiers.add(currentTier);
-                currentPressureBucket = pressureBucket;
-            }
-            currentTier.addAll(byOrder.getOrDefault(po.orderId(), List.of()));
-        }
-
-        for (int t = 0; t < tiers.size(); t++) {
-            List<MapRecord<String, Object, Object>> tier = tiers.get(t);
-            boolean awaitTier = tiers.size() > 1 && t < tiers.size() - 1;
-            CountDownLatch latch = awaitTier ? new CountDownLatch(tier.size()) : null;
-            for (MapRecord<String, Object, Object> rec : tier) {
-                submitRecord(rec, latch);
-            }
-            if (latch != null) {
-                latch.await();
-            }
-        }
-    }
-
-    private Future<?> submitRecord(MapRecord<String, Object, Object> record) throws InterruptedException {
-        return submitRecord(record, null);
-    }
-
-    private Future<?> submitRecord(MapRecord<String, Object, Object> record, CountDownLatch completionLatch)
-            throws InterruptedException {
-        inflight.acquire();
-        try {
-            return workerExecutor.submit(() -> {
-                try {
-                    UUID oid = parseOrderId(record);
-                    if (oid != null) {
-                        dispatchService.tryAssignNextOffer(oid);
-                    }
-                } catch (Exception e) {
-                    log.warn("Error dispatching stream record {}", record.getId(), e);
-                } finally {
-                    try {
-                        redis.opsForStream().acknowledge(
-                            DispatchService.STREAM_KEY, DispatchService.GROUP_NAME, record.getId());
-                        redis.opsForStream().delete(DispatchService.STREAM_KEY, record.getId());
-                    } catch (Exception ackErr) {
-                        log.debug("Failed to ACK/DEL stream record {}", record.getId(), ackErr);
-                    } finally {
-                        if (completionLatch != null) {
-                            completionLatch.countDown();
-                        }
-                        inflight.release();
-                    }
-                }
-            });
-        } catch (RuntimeException submitErr) {
-            if (completionLatch != null) {
-                completionLatch.countDown();
-            }
-            inflight.release();
-            throw submitErr;
-        }
-    }
-
-    private static UUID parseOrderId(MapRecord<String, Object, Object> record) {
-        Object rawId = record.getValue().get("order_id");
-        if (rawId == null) return null;
-        try {
-            return UUID.fromString(rawId.toString());
-        } catch (IllegalArgumentException e) {
-            return null;
         }
     }
 }
