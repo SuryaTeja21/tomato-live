@@ -128,8 +128,10 @@ erDiagram
    - `cancelOrder` and `deliverOrder` follow the exact same **`orders` → `offers` → `riders`** lock order (`UPDATE ... RETURNING rider_id`), eliminating deadlocks during `cancel-during-accept` races and releasing capacity across delivery and every cancellation path (`CUSTOMER`, `RESTAURANT`, `ADMIN`).
    - Late accepts fail immediately in step 2 (`expires_at > now()`), even before the `1s` expiry sweep transitions the row to `EXPIRED`.
 
-4. **Missed-Order Recovery**:
-   - If the process crashes or Redis fails between PostgreSQL `COMMIT` and `XADD`, or no rider was free initially, a scheduled recovery sweep re-enqueues unassigned `READY` orders older than `2s` with no active offer.
+4. **Missed-Order Recovery & Idle Scale-to-Zero**:
+   - On startup (`ApplicationReadyEvent`), `DispatchService` runs one recovery & expiry sweep immediately to pick up any `READY` orders or stale `PENDING` offers left over before a restart.
+   - Scheduled expiry and recovery sweeps use generation-guarded pending-work flags (`offerWorkPending`/`offerGen` and `readyWorkPending`/`readyGen`). When no active `READY` unassigned orders or `PENDING` offers exist, both sweeps short-circuit before touching PostgreSQL; clearing a flag checks `gen == genBefore` so concurrent work arrival cannot race-clear the flag.
+   - Combined with `hikari.minimum-idle=0`, `hikari.idle-timeout=120000`, Redis-only offline rider pruning (`pruneOfflineRiders`), and DB-free `/health`, PostgreSQL compute (Neon) can scale down to zero cleanly during idle periods.
 
 ## Key Trade-offs & Scaling Path
 

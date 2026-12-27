@@ -11,7 +11,9 @@ import java.util.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.event.EventListener;
 import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
@@ -37,6 +39,14 @@ public class DispatchService {
     private final double radiusKm;
     private final long retryCooldownMs;
 
+    private final Object offerLock = new Object();
+    private boolean offerWorkPending = true;
+    private long offerGen = 1;
+
+    private final Object readyLock = new Object();
+    private boolean readyWorkPending = true;
+    private long readyGen = 1;
+
     public DispatchService(
             JdbcTemplate db,
             StringRedisTemplate redis,
@@ -54,8 +64,43 @@ public class DispatchService {
         this.retryCooldownMs = retryCooldownMs;
     }
 
+    @EventListener(ApplicationReadyEvent.class)
+    public void runStartupRecoverySweep() {
+        markOfferWorkPending();
+        markReadyWorkPending();
+        expirePendingOffers();
+        recoveryAndPruneSweep();
+    }
+
+    public void markOfferWorkPending() {
+        synchronized (offerLock) {
+            offerGen++;
+            offerWorkPending = true;
+        }
+    }
+
+    public void markReadyWorkPending() {
+        synchronized (readyLock) {
+            readyGen++;
+            readyWorkPending = true;
+        }
+    }
+
+    public boolean isOfferWorkPending() {
+        synchronized (offerLock) {
+            return offerWorkPending;
+        }
+    }
+
+    public boolean isReadyWorkPending() {
+        synchronized (readyLock) {
+            return readyWorkPending;
+        }
+    }
+
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void onOrderReady(OrderReadyEvent event) {
+        markReadyWorkPending();
         try {
             enqueueReadyOrder(event.orderId());
         } catch (Exception e) {
@@ -96,10 +141,16 @@ public class DispatchService {
         if (activeOffers != null && activeOffers > 0) return false;
 
         List<NearbyRider> nearby = locations.findNearestOnlineRiders(order.restLat(), order.restLng(), radiusKm, 100);
-        if (nearby.isEmpty()) return false;
+        if (nearby.isEmpty()) {
+            markReadyWorkPending();
+            return false;
+        }
 
         Set<UUID> freeRiders = findRidersWithSpareCapacity(nearby.stream().map(NearbyRider::riderId).toList());
-        if (freeRiders.isEmpty()) return false;
+        if (freeRiders.isEmpty()) {
+            markReadyWorkPending();
+            return false;
+        }
 
         Map<UUID, Long> expiredAtByRider = new HashMap<>();
         db.query("""
@@ -152,6 +203,7 @@ public class DispatchService {
                 ON CONFLICT DO NOTHING
                 """, offerId, offerTtlMs, candidateId, orderId);
             if (inserted == 1) {
+                markOfferWorkPending();
                 return true;
             }
             Integer stillNeedsOffer = db.queryForObject("""
@@ -163,6 +215,7 @@ public class DispatchService {
                 return false;
             }
         }
+        markReadyWorkPending();
         return false;
     }
 
@@ -245,20 +298,56 @@ public class DispatchService {
 
     @Scheduled(fixedDelayString = "${app.dispatch.expiry-sweep-ms:1000}")
     public void expirePendingOffers() {
-        List<UUID> expiredOrderIds = db.query("""
-            UPDATE offers
-            SET status = 'EXPIRED'
-            WHERE status = 'PENDING' AND expires_at <= now()
-            RETURNING order_id
-            """, (rs, i) -> rs.getObject("order_id", UUID.class));
+        long genBefore;
+        synchronized (offerLock) {
+            if (!offerWorkPending) return;
+            genBefore = offerGen;
+        }
 
-        if (expiredOrderIds.isEmpty()) return;
+        List<ExpiryRow> rows = db.query("""
+            WITH exp AS (
+                UPDATE offers
+                SET status = 'EXPIRED'
+                WHERE status = 'PENDING' AND expires_at <= now()
+                RETURNING order_id
+            ),
+            rem AS (
+                SELECT EXISTS (
+                    SELECT 1 FROM offers
+                    WHERE status = 'PENDING' AND expires_at > now()
+                ) AS any_remaining
+            )
+            SELECT e.order_id, rem.any_remaining FROM exp e CROSS JOIN rem
+            UNION ALL
+            SELECT NULL::uuid AS order_id, rem.any_remaining FROM rem WHERE NOT EXISTS (SELECT 1 FROM exp)
+            """, (rs, i) -> new ExpiryRow(
+            rs.getObject("order_id", UUID.class),
+            rs.getBoolean("any_remaining")
+        ));
 
-        for (UUID orderId : new LinkedHashSet<>(expiredOrderIds)) {
-            try {
-                enqueueReadyOrder(orderId);
-            } catch (Exception e) {
-                log.warn("Failed to requeue order {} after offer expiry", orderId, e);
+        boolean anyRemaining = !rows.isEmpty() && rows.get(0).anyRemaining();
+        Set<UUID> expiredOrderIds = new LinkedHashSet<>();
+        for (ExpiryRow row : rows) {
+            if (row.orderId() != null) expiredOrderIds.add(row.orderId());
+        }
+
+        if (!expiredOrderIds.isEmpty()) {
+            markReadyWorkPending();
+            for (UUID orderId : expiredOrderIds) {
+                try {
+                    enqueueReadyOrder(orderId);
+                } catch (Exception e) {
+                    log.warn("Failed to requeue order {} after offer expiry", orderId, e);
+                }
+            }
+            return;
+        }
+
+        if (!anyRemaining) {
+            synchronized (offerLock) {
+                if (offerGen == genBefore) {
+                    offerWorkPending = false;
+                }
             }
         }
     }
@@ -269,6 +358,12 @@ public class DispatchService {
             locations.pruneOfflineRiders();
         } catch (Exception e) {
             log.warn("Offline rider prune sweep failed", e);
+        }
+
+        long genBefore;
+        synchronized (readyLock) {
+            if (!readyWorkPending) return;
+            genBefore = readyGen;
         }
 
         List<UUID> missedOrderIds = db.query("""
@@ -298,6 +393,19 @@ public class DispatchService {
                 log.warn("Recovery sweep failed to requeue order {}", orderId, e);
             }
         }
+
+        if (missedOrderIds.isEmpty()) {
+            Boolean anyReadyUnassigned = db.queryForObject(
+                "SELECT EXISTS (SELECT 1 FROM orders WHERE status = 'READY' AND rider_id IS NULL)",
+                Boolean.class);
+            if (Boolean.FALSE.equals(anyReadyUnassigned)) {
+                synchronized (readyLock) {
+                    if (readyGen == genBefore) {
+                        readyWorkPending = false;
+                    }
+                }
+            }
+        }
     }
 
     private Set<UUID> findRidersWithSpareCapacity(List<UUID> riderIds) {
@@ -317,6 +425,7 @@ public class DispatchService {
         return new HashSet<>(free);
     }
 
+    private record ExpiryRow(UUID orderId, boolean anyRemaining) {}
     private record OrderDispatchInfo(String status, UUID riderId, Double restLat, Double restLng) {}
     private record OfferRow(UUID id, UUID orderId, UUID riderId, String status, java.time.Instant expiresAt) {}
 }

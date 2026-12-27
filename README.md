@@ -79,17 +79,22 @@ docker run --rm -p 8080:8080 --network tomato-live_default \
 
 ## Test Logins & Auth
 
-- **Customer / Restaurant / Rider self-registration**:
+- **Customer / Restaurant / Rider self-registration & login** (works locally or against the live Render deployment):
   ```bash
-  curl -X POST http://localhost:8080/api/auth/register \
+  # Register a customer (or RESTAURANT / RIDER)
+  curl -X POST https://tomato-live-omfd.onrender.com/api/auth/register \
     -H "Content-Type: application/json" \
     -d '{"email":"customer1@example.com","password":"password123","role":"CUSTOMER","lat":12.9716,"lng":77.5946}'
+
+  # Sign in with the registered email & password
+  curl -X POST https://tomato-live-omfd.onrender.com/api/auth/login \
+    -H "Content-Type: application/json" \
+    -d '{"email":"customer1@example.com","password":"password123"}'
   ```
-  Login via `POST /api/auth/login` with `{"email":"...","password":"..."}`.
-- **Admin account**: Admins cannot self-register. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` at startup and sign in via `POST /api/auth/login`.
+- **Admin account**: Admins cannot self-register. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in your deployment environment at startup and sign in via `POST /api/auth/login`.
 - **Bulk eval actors** (when `EVAL_ENABLED=true`):
   ```bash
-  curl -X POST http://localhost:8080/api/eval/actors \
+  curl -X POST https://tomato-live-omfd.onrender.com/api/eval/actors \
     -H "Content-Type: application/json" \
     -d '{"riders":2,"restaurants":1,"customers":1,"near":{"lat":12.9716,"lng":77.5946},"rider_capacity":2}'
   ```
@@ -152,7 +157,7 @@ Requires Docker Postgres and Redis running (`docker compose up -d`):
 ```bash
 mvn test
 ```
-Runs 11 integration tests across [OrderAndPaymentIntegrationTest.java](src/test/java/com/tomato/OrderAndPaymentIntegrationTest.java), [DispatchIntegrationTest.java](src/test/java/com/tomato/DispatchIntegrationTest.java), and [TrackingOpsAndSupportIntegrationTest.java](src/test/java/com/tomato/TrackingOpsAndSupportIntegrationTest.java) covering parallel idempotency races, conditional state transitions, webhook tampering/replay, 60s offline detection, 30s offer expiry + late accept + recovery sweep, parallel accept & `cancel-during-accept` races, SSE connection-pool safety, ops delay classification, and Gemini multi-turn tool calling (`thoughtSignature` + anti-hallucination + fallback).
+Runs 14 integration tests across [OrderAndPaymentIntegrationTest.java](src/test/java/com/tomato/OrderAndPaymentIntegrationTest.java), [DispatchIntegrationTest.java](src/test/java/com/tomato/DispatchIntegrationTest.java), [DispatchIdleAndScaleToZeroTest.java](src/test/java/com/tomato/DispatchIdleAndScaleToZeroTest.java), and [TrackingOpsAndSupportIntegrationTest.java](src/test/java/com/tomato/TrackingOpsAndSupportIntegrationTest.java) covering parallel idempotency races, conditional state transitions, webhook tampering/replay, 60s offline detection, 30s offer expiry + late accept + recovery sweep, idle-skipping sweeps + startup recovery + concurrent flag races, parallel accept & `cancel-during-accept` races, SSE connection-pool safety, ops delay classification, and Gemini multi-turn tool calling (`thoughtSignature` + anti-hallucination + fallback).
 
 ### Run the 200-Order / 100-Moving-Rider Simulator
 ```bash
@@ -188,4 +193,4 @@ Measured locally against the Dockerized app (`Dockerfile` + Compose Postgres 16 
 
 ## AI Usage Log
 - **Starter skeleton**: Initial Spring Boot project, Flyway `V1` schema, `SecurityConfig`, `AuthController`, `ErrorHandler`, and `EvalController` provided in starter template.
-- **Coding Assistant (Antigravity / Gemini)**: Implemented Steps 2–5 incrementally (order idempotency & state machine, raw-body HMAC payment webhook, Redis GEO + Stream dispatch worker + recovery sweep, SSE tracking + Haversine ETA, ops delay classifier, Gemini `gemini-3.5-flash-lite` tool loop with `thoughtSignature` preservation & grounding/fallback, integration tests, simulator, and documentation), debugged multi-context Spring test stream sharing and Neon JDBC connection URL configuration, and verified both local Docker simulation and live Render end-to-end checks.
+- **Coding Assistant (Antigravity / Gemini)**: Implemented Steps 2–5 incrementally (order idempotency & state machine, raw-body HMAC payment webhook, Redis GEO + Stream dispatch worker + idle-skipping recovery/expiry sweeps + Hikari scale-to-zero settings, SSE tracking + Haversine ETA, ops delay classifier, Gemini `gemini-3.5-flash-lite` tool loop with `thoughtSignature` preservation & grounding/fallback, integration tests, simulator, and documentation), debugged multi-context Spring test stream sharing and Neon JDBC connection URL configuration, and verified both local Docker simulation and live Render end-to-end checks.
